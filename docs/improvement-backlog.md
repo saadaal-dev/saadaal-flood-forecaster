@@ -985,7 +985,8 @@ prediction exists before comparing dates.
 
 **Problem:** Every freshness and failure check in the pipeline is aggregate, so a single station can stop producing
 predictions indefinitely while monitoring stays green. Jowhar stopped on 2026-06-10 and the gap was found four months
-later by manual inspection, not by any alert (see DATA-004 for the root cause).
+later by manual inspection, not by any alert (see DATA-004 for the root cause). Sentry did record the resulting
+inference error every day, but no alert rule turned it into a notification (see evidence).
 
 **Evidence:**
 
@@ -1006,6 +1007,15 @@ later by manual inspection, not by any alert (see DATA-004 for the root cause).
   and prediction coverage specifically. It is also the **detection** counterpart to DATA-009, which owns per-station
   repair: detection without repair still loses a day of predictions, and repair without detection hides whatever the
   cascade could not fix.
+- **Sentry saw the outage; nobody was alerted.** The Sentry weekly report for 2026-11-27 to 2026-12-04 (project
+  `saadaal-flood-forecaster`) shows 7 errors, one per day, all a single ongoing issue:
+  `ValueError: Missing river level data for locations: {'Jowhar'}`, raised at inference. It counted as 0 new issues
+  because Sentry groups repeats into one existing issue, and no alert rule emails on an ongoing issue, so the only
+  signal was the weekly digest. (Checked 2026-12-07 from the owner's copy of the report.)
+- `utils/logging_config.py` sends only `ERROR` and above to Sentry as events; `INFO`/`WARNING` are breadcrumbs only. So
+  the DATA-004 station-inventory warnings (new, renamed or vanished stations), a single station failing in the daily
+  fetch, and the orchestrator's exit `2` (partial) never create a Sentry event. Exit codes are not reported to Sentry at
+  all.
 
 **Done when:**
 
@@ -1014,6 +1024,14 @@ later by manual inspection, not by any alert (see DATA-004 for the root cause).
 - [ ] A station missing from ingestion, or with no prediction newer than a configured maximum age, raises an alert that
       names the station.
 - [ ] Partial-success exit status from the orchestration script reaches monitoring/Sentry distinctly from full success.
+- [ ] Sentry alert rules (in the Sentry project, documented in the repo) email the owner when: a new issue appears; an
+      existing issue keeps occurring (for example, seen again on 2 consecutive days); and a stale-station or
+      missing-prediction event is raised. An ongoing issue such as the Jowhar `ValueError` must not stay visible only in
+      the weekly digest.
+- [ ] Stale station, missing prediction, partial run (exit `2`) and a DATA-004 inventory change are sent to Sentry as
+      events (`ERROR` or `capture_message`), tagged with the station name, not only logged as `WARNING`.
+- [ ] A test or a documented manual check confirms one simulated stale station produces exactly one Sentry event that
+      names the station.
 - [ ] Tests cover one station stale with the rest healthy, all stations stale, and an empty prediction table.
 - [ ] Operations documentation states the per-station thresholds and the response procedure.
 
