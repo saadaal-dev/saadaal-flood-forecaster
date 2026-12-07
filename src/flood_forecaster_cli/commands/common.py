@@ -31,7 +31,7 @@ def common_options(function):
         # Remove unneeded function parameters
         del kwargs["configfile"]
 
-        function(*args, **kwargs)
+        return function(*args, **kwargs)
 
     return updated_func
 

@@ -68,22 +68,40 @@ def fetch_openmeteo(configuration: Config, type: str, empty_table: bool = False,
 @common_options
 def fetch_river_data(configuration: Config):
     """
-    Fetch river level data from SWALIM API.
+    Fetch recent river levels per station from the SWALIM chart endpoint (DATA-004).
+
+    Exit status: 0 when every prediction station stored a reading for today, 2 when something
+    was stored but a prediction station is missing or failed (not worth retrying), 1 when
+    nothing could be fetched at all. The HTML levels page is only checked for inventory changes.
 
     USAGE:
     flood_forecaster_cli data_ingestion fetch-river-data [--configfile <path>]
 
     :param configuration: Configuration object containing settings.
     """
-    click.echo("Fetching river data from SWALIM API...")
-    from flood_forecaster.data_ingestion.swalim.river_level_api import fetch_latest_river_data, insert_river_data
-    historical_river_levels = fetch_latest_river_data(configuration)
+    click.echo("Fetching river data from SWALIM chart API, per station...")
+    from flood_forecaster.data_ingestion.swalim.river_level_api import (
+        check_station_inventory,
+        fetch_latest_river_data,
+        insert_river_data,
+        reconcile_station_ids_with_database,
+    )
+    result = fetch_latest_river_data(configuration)
 
-    if historical_river_levels:
-        new_river_levels_count = insert_river_data(historical_river_levels, configuration, avoid_duplicates=True)
-        click.echo(f"Inserted {new_river_levels_count} river levels into the database.")
+    if result.levels:
+        new_river_levels_count = insert_river_data(result.levels, configuration)
+        click.echo(f"Upserted {new_river_levels_count} river levels into the database.")
     else:
-        click.echo("No new river data fetched.")
+        click.echo("No river data fetched.")
+
+    # Reporting-only checks: they log divergence and never change what was stored.
+    check_station_inventory(configuration)
+    reconcile_station_ids_with_database(configuration)
+
+    click.echo(result.summary())
+    exit_code = result.exit_code()
+    if exit_code:
+        click.get_current_context().exit(exit_code)
 
 
 @data_ingestion.command("fetch-river-data-from-csv", help="Fetch river levels from CSV file (SNRFA and SWALIM exports)")

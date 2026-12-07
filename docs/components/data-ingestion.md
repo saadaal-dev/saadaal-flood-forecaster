@@ -11,9 +11,10 @@ objects, and persists them to PostgreSQL or CSV. It does not train models or cal
 |--------------------------|--------------------------------------------------------------------|------------------------------------------------------------------------------------------|----------------------------------------------------------------|
 | Open-Meteo archive API   | Locations in `data/static/forecast-locations.csv`                  | Parse daily temperature, precipitation, rain, and precipitation hours                    | `flood_forecaster.historical_weather`                          |
 | Open-Meteo forecast API  | Same configured locations; requests 16 forecast days               | Parse historical fields plus precipitation probability and maximum wind speed            | `flood_forecaster.forecast_weather`                            |
-| SWALIM levels page       | First seven HTML table rows, filtered to names in station metadata | Parse observed level and `DD-MM-YYYY` date. Positional and lossy — see source precedence | `flood_forecaster.historical_river_level`                      |
+| SWALIM chart endpoint    | Every station in `station-metadata.csv`, by explicit `station_id`  | Verify `otherDetails.stationName`, keep the last 7 days ending today                     | `flood_forecaster.historical_river_level` (daily command)      |
+| SWALIM levels page       | Station links in the `maps-data-grid` table                        | Inventory diff only: new, renamed or vanished stations are logged                        | Nothing stored                                                 |
 | SNRFA/SWALIM CSV exports | One station per command                                            | Normalize columns and reconcile by station/date                                          | `flood_forecaster.historical_river_level`                      |
-| SWALIM chart endpoint    | One station per command                                            | Convert chart JSON to a CSV-compatible frame                                             | Output CSV; not inserted by this command                       |
+| SWALIM chart export      | One station per command                                            | Convert chart JSON to a CSV-compatible frame                                             | Output CSV; not inserted by this command                       |
 | Shaqodoon sensors        | `public.sensor_readings`                                           | Clean and aggregate rainfall by day, then map sensor station to nearest weather location | Read directly during inference; source table is never modified |
 
 ## Weather flow
@@ -30,29 +31,42 @@ switch is separate from `[data] data_source`, which controls where modelling loa
 
 ## River flow
 
-The daily command scrapes the SWALIM HTML levels table and upserts the result. Historical backfill can use SNRFA/SWALIM
-CSV exports or the SWALIM chart helper commands.
+The daily command (`fetch-river-data`) fetches every station from the SWALIM chart endpoint by explicit `station_id` and
+upserts the last seven days, so a missed day heals on the next run. Historical backfill can use SNRFA/SWALIM CSV exports
+or the SWALIM chart helper commands.
 
-### Source precedence (current, and the decided target)
+### Source precedence (DATA-004)
 
-Three sources exist and they are not equivalent:
+| Source                                       | Addressing                               | Role                                                                    |
+|----------------------------------------------|------------------------------------------|-------------------------------------------------------------------------|
+| SWALIM chart endpoint (`/rivers/graph`)      | Explicit `station_id`, self-identifying  | Primary daily source; also `fill_river_data_gaps.py` (default) and export |
+| `public.station_river_data`                  | SQL join on `swalim_internal_id`         | `fill_river_data_gaps.py` fallback only                                 |
+| SWALIM levels page (HTML)                    | Station links in `maps-data-grid`        | Inventory discovery only; never feeds a stored reading                  |
 
-| Source                            | Addressing                             | Coverage                                            | Used by                                       |
-|-----------------------------------|----------------------------------------|-----------------------------------------------------|-----------------------------------------------|
-| SWALIM levels page (HTML)         | Row position in `maps-data-grid`       | Latest reading only                                 | The daily command, today                      |
-| SWALIM chart endpoint (`/graph`)  | Explicit `station_id`, self-identifying | Current year plus previous year on every call       | `fill_river_data_gaps.py` (default), export CLI |
-| `public.station_river_data`       | SQL join on `swalim_internal_id`       | Less complete (124/134 days of the Jowhar outage)   | `fill_river_data_gaps.py` fallback            |
+The HTML page used to be read positionally (`df.head(7)`), which silently dropped `Jowhar` from 2026-05-12 when
+`Deefow` was inserted above it. Now:
 
-**The HTML page is positional, and that has already cost a four-month outage.** `fetch_latest_river_data()` truncates
-with `df.head(7)`, so when SWALIM inserted `Deefow` above `Jowhar` on 2026-05-12, Jowhar fell to row 8 and stopped being
-ingested, with no log line. As at 2026-10-06 the page returns nine rows (eight stations plus a free-text footnote) and
-Jowhar is **still** being dropped by the daily command; only the stored history was repaired, by backfill.
+- Station ids come from `data/static/station-metadata.csv`. A response is used only when `otherDetails.stationName`
+  matches the requested station. Live `indicator` thresholds are compared with the CSV, and the CSV ids with
+  `river_station_metadata.swalim_internal_id` (read-only); divergence is logged (DATA-006).
+- The endpoint is `[river_data] swalim_graph_api_url`, optional, defaulting to `https://frrims.faoswalim.org/rivers/graph`.
+- Parsing lives in `swalim/chart_api.py` and is shared by the daily command, the CSV export and the backfill script. The
+  current-year list drives extraction; the previous year is optional enrichment, each reading under its real date.
+- All seven inventory stations are stored. Only the prediction stations (the keys of `station-mapping.json`) produce
+  warnings and decide the exit status.
+- A null `readingValue` is stored as NULL `level_m` and counted as "upstream reported no reading", separately from a
+  fetch failure. Persisting the difference is DATA-010.
+- Exit status: `0` every prediction station has today's reading; `2` partial (something stored, a prediction station
+  missing, null or failed); `1` nothing could be fetched. The orchestrator's `retry_command()` retries `1` but not `2`.
+- The inventory check logs stations that are new (such as `Deefow`), renamed (same id, other name) or no longer listed,
+  ignoring the footnote row. A failure to read the page is logged and does not change the exit status.
 
-[DATA-004](../improvement-backlog.md) replaces this: the chart endpoint becomes the primary daily source, fetched per
-station by explicit `station_id` with the returned `otherDetails.stationName` verified before anything is stored, and the
-HTML page is demoted to inventory discovery — reporting new, renamed or vanished stations without ever feeding a stored
-reading. Its implementation decisions (which stations must report, exit-status semantics, where the shared parser lives,
-endpoint configuration, and null-reading handling) are recorded in that backlog item.
+**Why the positional page was retired.** The old `fetch_latest_river_data()` truncated with `df.head(7)`, so when SWALIM
+inserted `Deefow` above `Jowhar` on 2026-05-12, Jowhar fell to row 8 and stopped being ingested, with no log line. As at
+2026-10-06 the page returned nine rows (eight stations plus a free-text footnote) and Jowhar was still being dropped by
+the daily command; only the stored history had been repaired, by backfill. `public.station_river_data` is the less
+complete fallback (124/134 days of that outage window, against 134/134 for the chart endpoint). The implementation
+decisions are recorded in [DATA-004](../improvement-backlog.md).
 
 All seven inventory stations are ingested, but only five are modelled: `Belet Weyne`, `Bulo Burti`, `Jowhar`, `Dollow`
 and `Luuq` have Prophet models, entries in `data/static/station-mapping.json`, and rows in `predicted_river_level`.
@@ -147,16 +161,14 @@ limitations.
 ## Failure behavior
 
 - API/library exceptions propagate from weather commands so the orchestrator can retry them.
-- The SWALIM latest-level fetch catches request failures and returns an empty list; the command then reports that no new
-  data was fetched and **exits 0**. A data problem is therefore invisible to the orchestrator today — a missing station
-  produces neither a log line nor a failing exit code. DATA-004 decision 2 replaces this with `0`/`2`/`1` for complete,
-  partial and total failure.
+- The SWALIM daily fetch records each station's failure (network, timeout, HTTP, malformed JSON, name mismatch) and
+  continues with the others; the command's exit status reports the result (see source precedence).
 - Production retries each ingestion command up to three times. Historical weather and river failures fall back to stored
-  data. `retry_command()` retries on any non-zero status, so under DATA-004 it also gains a non-retryable code.
+  data. `retry_command()` retries a total failure (`1`) but not a partial result (`2`).
 - Forecast failure is critical unless the maximum stored forecast date is at least five days after the current date.
   There is no equivalent freshness or completeness gate for river levels; that gap is DATA-009.
-- No SWALIM request sets a timeout, so a hung upstream hangs the cron run.
-- **SEC-001:** Open-Meteo and SWALIM requests currently disable TLS certificate verification.
+- **SEC-001:** Open-Meteo requests currently disable TLS certificate verification. SWALIM requests verify certificates
+  and set a 30-second timeout.
 
 Priorities and completion criteria for these gaps are maintained in
 the [improvement backlog](../improvement-backlog.md).
@@ -174,6 +186,7 @@ python scripts/maintenance/clear_cache.py
 ## Key implementation paths
 
 - Weather: `src/flood_forecaster/data_ingestion/openmeteo/`
-- River data: `src/flood_forecaster/data_ingestion/swalim/river_level_api.py`
+- River data: `src/flood_forecaster/data_ingestion/swalim/river_level_api.py` (daily fetch, inventory, storage) and
+  `chart_api.py` (shared chart client and parser)
 - Database/CSV loaders: `src/flood_forecaster/data_ingestion/load.py`
 - Sensor model and mapping: `src/flood_forecaster/data_model/sensor_readings.py`, `src/flood_forecaster/utils/geo.py`

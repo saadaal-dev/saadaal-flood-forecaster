@@ -1,6 +1,7 @@
 from collections import OrderedDict
-from datetime import date, datetime
-from typing import List, Optional
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Dict, List, Optional
 
 import pandas as pd
 import pandera.pandas as pa
@@ -10,67 +11,297 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from flood_forecaster import DatabaseConnection
+from flood_forecaster.data_ingestion.swalim.chart_api import (
+    DEFAULT_GRAPH_API_URL,
+    DEFAULT_LEVELS_PAGE_URL,
+    REQUEST_TIMEOUT_SECONDS,
+    ChartApiError,
+    ChartReadings,
+    fetch_station_readings,
+)
 from flood_forecaster.data_model.river_level import HistoricalRiverLevel, StationDataFrameSchema
-from flood_forecaster.data_model.river_station import get_river_station_names, get_river_station_metadata
+from flood_forecaster.data_model.river_station import RiverStation, get_river_station_metadata, get_river_stations_static
 from flood_forecaster.utils.configuration import Config
 from flood_forecaster.utils.logging_config import get_logger
 
 logger = get_logger(__name__)
 
-def fetch_latest_river_data(config: Config) -> List[HistoricalRiverLevel]:
+# Days stored per daily run, ending on the expected date. A bounded window lets a missed
+# day self-heal on the next run without turning the daily command into a backfill.
+DAILY_WINDOW_DAYS = 7
+
+# Exit statuses of `flood-cli data-ingestion fetch-river-data` (DATA-004, decision 2).
+EXIT_COMPLETE = 0   # every prediction station stored a reading for the expected date
+EXIT_NOTHING = 1    # nothing could be fetched at all; the orchestrator retries this
+EXIT_PARTIAL = 2    # something stored, a prediction station missing; reported, not retried
+
+STATUS_STORED = "stored"            # a reading for the expected date
+STATUS_NO_READING = "no_reading"    # upstream answered with a null reading for the expected date
+STATUS_MISSING = "missing"          # upstream answered, but has no entry for the expected date
+STATUS_FAILED = "failed"            # fetch failed, malformed response, or station-name mismatch
+
+
+def get_swalim_graph_api_url(config: Config) -> str:
+    """Optional `[river_data] swalim_graph_api_url`; an older deployed config without it keeps working."""
+    return config.load_river_data_config().get("swalim_graph_api_url") or DEFAULT_GRAPH_API_URL
+
+
+def get_swalim_levels_page_url(config: Config) -> str:
+    return config.load_river_data_config().get("swalim_api_url") or DEFAULT_LEVELS_PAGE_URL
+
+
+def get_prediction_station_names(config: Config) -> List[str]:
+    """The stations that drive warnings and the exit status: those with a configured model mapping."""
+    return list(config.load_station_mapping().keys())
+
+
+def fetch_station_chart(config: Config, station_name: str, timeout: float = REQUEST_TIMEOUT_SECONDS) -> ChartReadings:
+    """Fetch one station from the chart endpoint, resolving its id from the static station metadata."""
+    station = get_river_station_metadata(config, station_name)
+    logger.debug(f"Fetching chart data for station: {station_name} (ID: {station.id})")
+    return fetch_station_readings(get_swalim_graph_api_url(config), station.id, station.name, timeout)
+
+
+@dataclass
+class StationOutcome:
+    station_name: str
+    station_id: Optional[int]
+    prediction_station: bool
+    status: str
+    detail: str = ""
+    null_readings: int = 0
+
+
+@dataclass
+class RiverFetchResult:
+    expected_date: date
+    levels: List[HistoricalRiverLevel] = field(default_factory=list)
+    outcomes: List[StationOutcome] = field(default_factory=list)
+
+    def exit_code(self) -> int:
+        if all(o.status == STATUS_FAILED for o in self.outcomes):  # also true for no outcomes
+            return EXIT_NOTHING
+        prediction = [o for o in self.outcomes if o.prediction_station]
+        if all(o.status == STATUS_STORED for o in prediction):
+            return EXIT_COMPLETE
+        return EXIT_PARTIAL
+
+    def count(self, status: str, prediction_only: bool = False) -> int:
+        return sum(1 for o in self.outcomes if o.status == status and (o.prediction_station or not prediction_only))
+
+    def summary(self) -> str:
+        nulls = sum(o.null_readings for o in self.outcomes)
+        missing = [o.station_name for o in self.outcomes if o.prediction_station and o.status != STATUS_STORED]
+        return (
+            f"River levels for {self.expected_date}: {self.count(STATUS_STORED)} station(s) with a reading, "
+            f"{self.count(STATUS_NO_READING)} upstream reported no reading, {self.count(STATUS_MISSING)} absent upstream, "
+            f"{self.count(STATUS_FAILED)} fetch failed; {nulls} null reading(s) in the window "
+            f"(upstream has no reading, not a fetch failure). "
+            f"Prediction stations without a reading: {', '.join(missing) if missing else 'none'}."
+        )
+
+
+def _outcome_for(readings: ChartReadings, expected_date: date) -> StationOutcome:
+    if expected_date not in readings.current_year and expected_date not in readings.previous_year:
+        status, detail = STATUS_MISSING, f"no entry for {expected_date} in the upstream response"
+    elif readings.merged()[expected_date] is None:
+        status, detail = STATUS_NO_READING, f"upstream reports no reading for {expected_date}"
+    else:
+        status, detail = STATUS_STORED, f"{readings.merged()[expected_date]} m on {expected_date}"
+    return StationOutcome(readings.station_name, readings.station_id, False, status, detail)
+
+
+def report_threshold_divergence(station: RiverStation, readings: ChartReadings) -> List[str]:
+    """Compare the chart's `indicator` thresholds with the static metadata; return one message per divergence."""
+    pairs = [
+        ("moderate", station.moderate_threshold, readings.thresholds.moderate),
+        ("high", station.high_threshold, readings.thresholds.high),
+        ("bankfull", station.full_threshold, readings.thresholds.bankfull),
+    ]
+    messages = [
+        f"{station.name}: {label} threshold is {stored} in station-metadata.csv but {live} upstream"
+        for label, stored, live in pairs
+        if live is not None and abs(float(stored) - live) > 1e-6
+    ]
+    for message in messages:
+        logger.warning(message + " (see DATA-006)")
+    return messages
+
+
+def fetch_latest_river_data(config: Config, expected_date: Optional[date] = None,
+                            timeout: float = REQUEST_TIMEOUT_SECONDS) -> RiverFetchResult:
     """
-    Fetches the latest river data from the SWALIM website
-    :param config:
-    :return: list of HistoricalRiverLevel objects with the latest river data
+    Fetch recent river levels for every inventory station from the SWALIM chart endpoint.
+
+    Each station is addressed by its explicit `station_id` and its response is accepted only
+    when `otherDetails.stationName` matches (DATA-004). All inventory stations are fetched and
+    stored so history stays complete, but only the prediction stations (those in the station
+    mapping) produce warnings and decide the exit status. Null readings are kept as NULL
+    `level_m` and counted separately from fetch failures (decision 5).
+
+    Nothing here reads the HTML levels page; see `check_station_inventory()`.
+
+    :param expected_date: the day each prediction station should have a reading for; defaults to today.
+    :return: the rows to store and a per-station outcome; `exit_code()` gives the command status.
     """
-    url = config.load_river_data_config()["swalim_api_url"]
-    try:
-        response = requests.get(url, verify=False)
-        response.raise_for_status()
+    expected_date = expected_date or date.today()
+    window_start = expected_date - timedelta(days=DAILY_WINDOW_DAYS - 1)
+    prediction_names = set(get_prediction_station_names(config))
+    stations = get_river_stations_static(config)
+    result = RiverFetchResult(expected_date=expected_date)
 
-        # Parse the response: Dependent on the structure of the html
-        parsed_response = BeautifulSoup(response.content, "html.parser")
-        data_table = parsed_response.find("table", id="maps-data-grid")
-        df = pd.read_html(str(data_table))[0]
-        df = df.head(7)  # Get the 7 stations
+    for name in sorted(prediction_names - {s.name for s in stations}):
+        logger.error(
+            f"Prediction station '{name}' is in the station mapping but not in station-metadata.csv, "
+            f"so it has no SWALIM station id and cannot be fetched."
+        )
+        result.outcomes.append(StationOutcome(name, None, True, STATUS_FAILED, "no station id configured"))
 
-        # NOTE: station_number is not defined in the input HTML table
-        # Ideally it should be resolved from the station name here.
-
-        return _get_new_river_levels(config, df)
-
-    except requests.exceptions.HTTPError as http_err:
-        logger.error(f"HTTP error occurred: {http_err}")
-        logger.error("Couldn't fetch the latest river data")
-
-    except requests.exceptions.RequestException as err:
-        logger.error(f"Error occurred: {err}")
-        logger.error("Couldn't fetch the latest river data")
-
-    logger.error("Error: No river data found")
-    return []
-
-
-def _get_new_river_levels(config, df) -> List[HistoricalRiverLevel]:
-    river_station_names = get_river_station_names(config)
-
-    new_level_data = []
-    for station in river_station_names:
-        # find in df the only row where station name is equal to station
-        row_list = df[df["Station"].astype(str) == station].head(1).to_dict(orient="records")
-        if row_list:
-            data_dict = row_list[0]
-            station_level = HistoricalRiverLevel(
-                location_name=station,
-                date=pd.to_datetime(data_dict["Date"], format="%d-%m-%Y"),
-                level_m=pd.to_numeric(data_dict["Observed River Level (m)"], errors="coerce"),
-                # NOTE: station_number is not defined in the input HTML table
-                # TODO: station_number=resolve_station_number(data_dict["Station"]),
+    url = get_swalim_graph_api_url(config)
+    for station in stations:
+        is_prediction = station.name in prediction_names
+        try:
+            readings = fetch_station_readings(url, station.id, station.name, timeout)
+        except ChartApiError as err:
+            outcome = StationOutcome(station.name, station.id, is_prediction, STATUS_FAILED, f"{type(err).__name__}: {err}")
+        else:
+            report_threshold_divergence(station, readings)
+            window = {d: v for d, v in readings.merged().items() if window_start <= d <= expected_date}
+            result.levels.extend(
+                HistoricalRiverLevel(location_name=station.name, date=d, level_m=v) for d, v in sorted(window.items())
             )
-            new_level_data.append(station_level)
-    logger.debug(
-        "Fetched latest river levels for stations: " + ", ".join([level.location_name for level in new_level_data]))
-    return new_level_data
+            outcome = _outcome_for(readings, expected_date)
+            outcome.prediction_station = is_prediction
+            outcome.null_readings = sum(1 for v in window.values() if v is None)
+        result.outcomes.append(outcome)
+
+        message = f"{station.name} (station_id={station.id}): {outcome.status} - {outcome.detail}"
+        if outcome.status == STATUS_STORED:
+            logger.info(message)
+        elif is_prediction:
+            logger.warning(
+                f"{message}. This prediction station has no fresh reading; its forecasts will age. "
+                f"Check https://frrims.faoswalim.org/rivers/levels and the station id in station-metadata.csv."
+            )
+        else:
+            logger.info(message + " (non-prediction station; does not affect the run status)")
+
+    logger.info(result.summary())
+    return result
+
+
+@dataclass
+class InventoryReport:
+    new: Dict[int, str] = field(default_factory=dict)
+    renamed: Dict[int, tuple] = field(default_factory=dict)
+    vanished: Dict[int, str] = field(default_factory=dict)
+
+    @property
+    def clean(self) -> bool:
+        return not (self.new or self.renamed or self.vanished)
+
+
+def parse_levels_page_inventory(html: str) -> Dict[int, str]:
+    """
+    Station id -> name from the levels page's `maps-data-grid` table.
+
+    Only rows carrying a station link (`data-station_id`) count, so the free-text footnote
+    row at the bottom of the table is rejected rather than reported as a station. Row order
+    is ignored: it is exactly what failed on 2026-05-12.
+    """
+    table = BeautifulSoup(html, "html.parser").find("table", id="maps-data-grid")
+    if table is None:
+        raise ValueError("maps-data-grid table not found on the levels page")
+    inventory: Dict[int, str] = {}
+    for link in table.find_all("a", attrs={"data-station_id": True}):
+        try:
+            station_id = int(link["data-station_id"])
+        except ValueError:
+            continue
+        name = link.get_text(strip=True)
+        if name:
+            inventory[station_id] = name
+    return inventory
+
+
+def diff_station_inventory(configured: Dict[int, str], upstream: Dict[int, str]) -> InventoryReport:
+    report = InventoryReport()
+    for station_id, name in upstream.items():
+        if station_id not in configured:
+            report.new[station_id] = name
+        elif configured[station_id].strip().casefold() != name.strip().casefold():
+            report.renamed[station_id] = (configured[station_id], name)
+    for station_id, name in configured.items():
+        if station_id not in upstream:
+            report.vanished[station_id] = name
+    return report
+
+
+def check_station_inventory(config: Config, timeout: float = REQUEST_TIMEOUT_SECONDS) -> Optional[InventoryReport]:
+    """
+    Inventory discovery against the HTML levels page. Reports, never stores.
+
+    New, renamed or no-longer-listed stations are logged as warnings. A failure to read the
+    page is logged and returns None; it does not affect the command's exit status, because
+    no reading depends on this page any more.
+    """
+    url = get_swalim_levels_page_url(config)
+    try:
+        response = requests.get(url, timeout=timeout)
+        response.raise_for_status()
+        upstream = parse_levels_page_inventory(response.text)
+    except (requests.exceptions.RequestException, ValueError) as err:
+        logger.warning(f"Station inventory check skipped: could not read {url}: {err}")
+        return None
+
+    configured = {s.id: s.name for s in get_river_stations_static(config)}
+    report = diff_station_inventory(configured, upstream)
+    for station_id, name in report.new.items():
+        logger.warning(f"SWALIM lists a station not in station-metadata.csv: '{name}' (station_id={station_id}). "
+                       f"Readings are not ingested for it until it is added.")
+    for station_id, (old, new) in report.renamed.items():
+        logger.warning(f"SWALIM station_id={station_id} is named '{new}' upstream but '{old}' in station-metadata.csv; "
+                       f"its chart response will be rejected until the names agree.")
+    for station_id, name in report.vanished.items():
+        logger.warning(f"Configured station '{name}' (station_id={station_id}) is no longer listed on {url}.")
+    if report.clean:
+        logger.info(f"Station inventory matches {url} ({len(upstream)} stations).")
+    return report
+
+
+def diff_station_ids(csv_ids: Dict[str, int], db_ids: Dict[str, int]) -> List[str]:
+    """Divergence between station-metadata.csv ids and `river_station_metadata.swalim_internal_id`."""
+    messages = []
+    for name in sorted(set(csv_ids) | set(db_ids)):
+        if name not in db_ids:
+            messages.append(f"{name}: id {csv_ids[name]} in station-metadata.csv but no swalim_internal_id in the database")
+        elif name not in csv_ids:
+            messages.append(f"{name}: swalim_internal_id {db_ids[name]} in the database but not in station-metadata.csv")
+        elif csv_ids[name] != db_ids[name]:
+            messages.append(f"{name}: id {csv_ids[name]} in station-metadata.csv but {db_ids[name]} in the database")
+    return messages
+
+
+def reconcile_station_ids_with_database(config: Config) -> Optional[List[str]]:
+    """
+    Read-only check that the CSV station ids agree with `river_station_metadata.swalim_internal_id`.
+
+    The CSV stays the resolver (DATA-004, decision 6); choosing a single owner is DATA-006.
+    Returns None when the database cannot be read.
+    """
+    try:
+        with DatabaseConnection(config).engine.connect() as conn:
+            rows = conn.execute(text(
+                "SELECT station_name, swalim_internal_id FROM flood_forecaster.river_station_metadata "
+                "WHERE swalim_internal_id IS NOT NULL"
+            )).fetchall()
+    except Exception as err:  # noqa: BLE001 - a reporting check must not fail ingestion
+        logger.warning(f"Station id reconciliation skipped: could not read river_station_metadata: {err}")
+        return None
+    messages = diff_station_ids({s.name: s.id for s in get_river_stations_static(config)}, {r[0]: r[1] for r in rows})
+    for message in messages:
+        logger.warning(message + " (see DATA-006)")
+    return messages
 
 
 def _normalize_reading_date(value) -> Optional[date]:
@@ -405,188 +636,60 @@ def __load_swalim_river_data(file_path: str, location_name: str) -> pa.typing.Da
     return StationDataFrameSchema.validate(df)
 
 
+CHART_CSV_COLUMNS = [
+    "date",
+    "bankfull",
+    "highfloodrisk",
+    "moderatefloodrisk",
+    "longtermmean",
+    "previousreadingvalue",
+    "readingvalue",
+]
+
+
 def fetch_river_data_from_chart_api(config: Config, station_name: str) -> pd.DataFrame:
     """
-    Fetch river data from the SWALIM API (chart data).
-    :param config: Configuration object containing settings.
-    :param station_name: Name of the river station to fetch data for.
-    :return: List of raw river level data for the specified station (equivalent to the export button on the SWALIM website).
+    Fetch one station from the SWALIM chart endpoint as the CSV export frame.
+
+    Thin wrapper over `chart_api` (equivalent to the export button on the SWALIM website): one
+    row per current-year day, with `previousreadingvalue` holding the same day-month one year
+    earlier. Previous-year days that have no current-year row yet (later in the year) get a row
+    with an empty `readingvalue`, so `__load_swalim_river_data()` still recovers them. A
+    previous-year 29 February has no counterpart in a non-leap year and cannot be represented in
+    this layout; it is logged and skipped here (the backfill path reads it by its real date).
+
+    :raises ChartApiError: on fetch failure, malformed response or station-name mismatch.
     """
-    # FIXME: URL for the SWALIM API to fetch river data is different from the one used in the SWALIM website for the latest data.
-    url = config.load_river_data_config()["swalim_api_url"].replace("/levels", "/graph")
+    readings = fetch_station_chart(config, station_name)
+    if not readings.current_year and not readings.previous_year:
+        logger.warning(f"No data found for station: {station_name}")
+        return pd.DataFrame(columns=CHART_CSV_COLUMNS)
 
-    # get the station ID from the station name
-    station = get_river_station_metadata(config, station_name)
-    station_id = station.id
-    logger.debug(f"Fetching river data for station: {station_name} (ID: {station_id})")
+    if readings.current_year:
+        current_year = max(readings.current_year).year
+    else:
+        current_year = max(readings.previous_year).year + 1
 
-    # Fetch river data from the SWALIM API
-    # This request returns a JSON with the river data for the given station.
-    # NOTE: POST requests to this URL with payload:
-    # {
-    #     'station_id': station_id,
-    #     'start_timestamp': 0,
-    #     'end_timestamp': 0
-    # }
-    # Example of response:
-    # {
-    #     "gaugeReadingList": [
-    #         {
-    #             'gaugeReadingId': '142628',
-    #             'dateOfReading': '1735709795000',
-    #             'readingValue': '2.08',
-    #             'riverId': '2',
-    #             'gaugeReaderId': '7',
-    #             'stationId': '2',
-    #             'readingType': 'River Level Reading',
-    #             'longtermMean': None,
-    #             'historicalMax': None,
-    #             'historicalMin': None,
-    #             'dateOfReadingStr': '01-01-2025',
-    #             'isHistoric': 'false',
-    #             'isValidated': 'true'
-    #         },
-    #     ],
-    #     "indicator": {
-    #         "indicatorId": "7",
-    #         "riverId": "2",
-    #         "stationId": "2",
-    #         "moderateRiskLevelVal": "4.50",
-    #         "highRiskLevelVal": "5.00",
-    #         "bankFullVal": "6.00",
-    #         "indicator_color": "",
-    #         "indicatorColor": ""
-    #     },
-    #     "otherDetails": {
-    #         "riverName": "Jubba River",
-    #         "stationName": "Dollow"
-    #     },
-    #     "previous_year": {
-    #         "gaugeReadingList": {
-    #             "01-01-2024": {
-    #                 "gaugeReadingId": "140391",
-    #                 "dateOfReading": "1704090336000",
-    #                 "readingValue": "2.18",
-    #                 "riverId": "2",
-    #                 "gaugeReaderId": "7",
-    #                 "stationId": "2",
-    #                 "readingType": "River Level Reading",
-    #                 "longtermMean": null,
-    #                 "historicalMax": null,
-    #                 "historicalMin": null,
-    #                 "dateOfReadingStr": "01-01-2024",
-    #                 "isHistoric": "false",
-    #                 "isValidated": "true"
-    #             }
-    #         }
-    #     }
-    # }
-    try:
-        response = requests.post(
-            url,
-            data={
-                "station_id": station_id,
-                "start_timestamp": 0,
-                "end_timestamp": 0
-            },
-            headers={
-                "Accept": "*/*",
-                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "Referer": "https://frrims.faoswalim.org/rivers/levels",
-            },
-            verify=False  # Disable SSL verification
-        )
-        response.raise_for_status()
+    aligned_previous: Dict[date, Optional[float]] = {}
+    for day, value in readings.previous_year.items():
+        try:
+            aligned_previous[day.replace(year=day.year + 1)] = value
+        except ValueError:
+            logger.info(f"{station_name}: previous-year reading for {day} has no counterpart in {day.year + 1}; skipped in CSV export")
 
-        # Parse the response
-        data = response.json()
-        if not data:
-            logger.warning(f"No data found for station: {station_name}")
-            return pd.DataFrame(
-                columns=[
-                    "date",
-                    "bankfull",
-                    "highfloodrisk",
-                    "moderatefloodrisk",
-                    "longtermmean",
-                    "previousreadingvalue",
-                    "readingvalue"
-                ]
-            )
-        
-        # # DEBUG: store raw json data for debugging
-        # swalim_dir = config.load_data_csv_config()["swalim_raw_data_dir"]
-        # if not swalim_dir.endswith('/'):
-        #     swalim_dir += '/'
-        # with open(f"{swalim_dir}{station_name.lower().replace(' ', '_')}_river_levels_as_at_" \
-        #           f"{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.json", "w") as f:
-        #     import json
-        #     json.dump(data, f, indent=4)
-        
-        if "gaugeReadingList" not in data and "previous_year" not in data and "gaugeReadingList" not in data["previous_year"]:
-            # If the expected keys are not present, print an error message and raise an exception
-            logger.error(f"Unexpected data format for station: {station_name}")
-            raise ValueError(f"Unexpected data format for station: {station_name}")
-        current_year_data_by_date = {entry["dateOfReadingStr"]: entry for entry in data["gaugeReadingList"]}
-        previous_year_data_by_date = data["previous_year"]["gaugeReadingList"]
-
-        # Extract the current year from the data
-        current_year = next(iter(current_year_data_by_date.keys())).split("-")[2]
-
-        # Combine data into the following format:
-        # "date","bankfull","highfloodrisk","moderatefloodrisk","longtermmean","previousreadingvalue","readingvalue"
-        river_levels = []
-
-        # FIXME: handle leap years correctly
-        # ASSUMPTION: previous year data has an entry for all dates
-        for entry in previous_year_data_by_date.values():
-            # Get the current year date corresponding to the previous year entry (adjust to current year)
-            current_year_date = entry["dateOfReadingStr"].split("-")
-            current_year_date[2] = current_year  # Replace the year with the current year
-            current_year_date = "-".join(current_year_date)
-            
-            current_year_entry = current_year_data_by_date.get(current_year_date, {})
-
-            try:
-                # Parse DD-MM-YYYY date format
-                date = pd.to_datetime(current_year_date, format="%d-%m-%Y")
-            except ValueError:
-                # getting invalid date for leap year (e.g. 29-02-2024)
-                # how is this handled in the SWALIM website? --> date is duplicated (!)
-                # Consider as leap year issue, skip
-                continue
-            bankfull = data.get("indicator", {}).get("bankFullVal", None)
-            highfloodrisk = data.get("indicator", {}).get("highRiskLevelVal", None)
-            moderatefloodrisk = data.get("indicator", {}).get("moderateRiskLevelVal", None)
-            longtermmean = current_year_entry.get("longtermMean", None)
-            previousreadingvalue = entry["readingValue"]
-            readingvalue = current_year_entry.get("readingValue", None)
-            river_levels.append((
-                date,
-                bankfull,
-                highfloodrisk,
-                moderatefloodrisk,
-                longtermmean,
-                previousreadingvalue,
-                readingvalue
-            ))
-
-        return pd.DataFrame(
-            river_levels,
-            columns=[
-                "date",
-                "bankfull",
-                "highfloodrisk",
-                "moderatefloodrisk",
-                "longtermmean",
-                "previousreadingvalue",
-                "readingvalue"
-            ]
-        )
-    except requests.exceptions.HTTPError as http_err:
-        logger.error(f"HTTP error occurred: {http_err}")
-        logger.error("Couldn't fetch the river data from the API")
-        raise RuntimeError(f"HTTP error occurred: {http_err}") from http_err
+    thresholds = readings.thresholds
+    rows = []
+    for day in sorted(set(readings.current_year) | {d for d in aligned_previous if d.year == current_year}):
+        rows.append((
+            pd.Timestamp(day),
+            thresholds.bankfull,
+            thresholds.high,
+            thresholds.moderate,
+            readings.long_term_mean.get(day),
+            aligned_previous.get(day),
+            readings.current_year.get(day),
+        ))
+    return pd.DataFrame(rows, columns=CHART_CSV_COLUMNS)
 
 
 # Load data from CSV file
