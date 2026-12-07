@@ -289,43 +289,19 @@ def fetch_from_chart_api(config: Config, station: str, start: date, end: date) -
     """
     Readings from SWALIM's /rivers/graph endpoint, restricted to [start, end].
 
-    The response carries the current year in 'readingvalue' and the same
-    calendar day one year earlier in 'previousreadingvalue', so a single call
-    can cover roughly two years. Both are used, matching the reconciliation the
-    CSV loader already performs.
+    Thin wrapper over `flood_forecaster.data_ingestion.swalim.chart_api`, which owns the
+    request, the station-name check and the parse (DATA-004). The response covers the
+    current year and the previous year, each reading under its real date, so leap days
+    need no special case; the current year takes precedence. Null readings are dropped
+    here because this script only inserts usable values.
     """
-    import pandas as pd
-    from flood_forecaster.data_ingestion.swalim.river_level_api import (
-        fetch_river_data_from_chart_api,
-    )
+    from flood_forecaster.data_ingestion.swalim.river_level_api import fetch_station_chart
 
-    df = fetch_river_data_from_chart_api(config, station)
-    if df is None or df.empty:
-        return {}
-
-    readings: Dict[date, float] = {}
-
-    def absorb(frame, value_col, year_offset: int) -> None:
-        if value_col not in frame.columns:
-            return
-        subset = frame[["date", value_col]].copy()
-        subset[value_col] = pd.to_numeric(subset[value_col], errors="coerce")
-        subset = subset.dropna(subset=["date", value_col])
-        for row in subset.itertuples(index=False):
-            day = row.date
-            day = day.date() if hasattr(day, "date") else day
-            if year_offset:
-                try:
-                    day = day.replace(year=day.year + year_offset)
-                except ValueError:
-                    continue  # 29 Feb with no counterpart in the shifted year
-            if start <= day <= end:
-                readings[day] = float(getattr(row, value_col))
-
-    # Current year takes precedence over the previous-year echo.
-    absorb(df, "previousreadingvalue", -1)
-    absorb(df, "readingvalue", 0)
-    return readings
+    return {
+        day: value
+        for day, value in fetch_station_chart(config, station).merged().items()
+        if value is not None and start <= day <= end
+    }
 
 
 # --------------------------------------------------------------------------- #

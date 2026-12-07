@@ -138,6 +138,13 @@ retry_command() {
         else
             local exit_code=$?
             echo -e "${RED}❌ FAILED (exit code: $exit_code)${NC}"
+            if [ "$exit_code" -eq 2 ]; then
+                # 2 = partial result, e.g. upstream has no reading yet for a station (DATA-004).
+                # Retrying cannot fix that, so report it and move on.
+                echo -e "${YELLOW}⚠  Partial result (exit code 2): not retrying${NC}"
+                ((FAILURE_COUNT++))
+                return 2
+            fi
             if [ $attempt -lt $max_attempts ]; then
                 echo -e "${YELLOW}⏳ Waiting ${wait_time}s before retry...${NC}"
                 sleep $wait_time

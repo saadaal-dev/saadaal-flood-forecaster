@@ -11,16 +11,18 @@ from flood_forecaster.data_model.river_level import HistoricalRiverLevel
 from flood_forecaster.utils.configuration import Config
 
 
-@pytest.mark.integration_db
-class TestConfig(unittest.TestCase):
+@pytest.mark.integration
+class TestFetchLatestRiverData(unittest.TestCase):
+    """Live SWALIM chart endpoint, network only (no database). Replaces the old `len(...) == 7` check (DATA-004)."""
 
     def test_fetch_latest_river_data(self):
-        # Mock configuration
         config = Config("src/tests/mock_config.ini")
-        historical_river_levels = fetch_latest_river_data(config)
-        self.assertEqual(len(historical_river_levels), 7, "Expected to fetch 7 historical river levels")
-        river_names = [i.location_name for i in historical_river_levels]
-        self.assertIn("Luuq", river_names, "Expected river station Luuq to be present in the fetched data")
+        result = fetch_latest_river_data(config)
+        outcomes = {o.station_name: o for o in result.outcomes}
+        for station in ("Belet Weyne", "Bulo Burti", "Jowhar", "Dollow", "Luuq"):
+            self.assertIn(station, outcomes)
+            self.assertNotEqual(outcomes[station].status, "failed", outcomes[station].detail)
+        self.assertNotEqual(result.exit_code(), 1, result.summary())
 
 
 TEST_STATION = "DATA005_INTEGRATION_TEST"
