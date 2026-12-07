@@ -254,6 +254,60 @@ rationale is that the chart endpoint is addressed by explicit `station_id`, its 
 full history on every call — so it is both immune to the failure that caused this incident and self-healing for gaps,
 which is what DATA-009 depends on.
 
+**Implementation decisions, recorded 2026-10-06.** Six questions were open after the direction was set. All are now
+decided, so this item can be implemented without further arbitration.
+
+1. **Which stations must report — the five prediction stations, not the seven in the inventory.** `models/` holds
+   exactly five Prophet models (`Belet Weyne`, `Bulo Burti`, `Jowhar`, `Dollow`, `Luuq`), `data/static/station-mapping.json`
+   describes the same five, `PHASE 2` of `scripts/amadeus_saadaal_flood_forecaster_resilient.sh` iterates that same
+   `STATIONS` array, and `flood_forecaster.predicted_river_level` contains rows for those five and no others.
+   `Bardheere` and `Bualle` are ingested but model nothing: both are `status = 'Non Functional'` in
+   `river_station_metadata`, both show `---` instead of a level on the live page, and SWALIM's own footnote explains why
+   (Bardheere's bridge was swept away in November 2023, Bualle's gauge broke in March 2024). So all seven are still
+   *fetched and stored* — the history stays complete for later retraining — but only the five drive the actionable
+   warning and the exit status. Warning daily about two stations nobody can fix and nothing consumes is how alerting
+   gets ignored. The five-station set is derived from the configured station mapping, not hardcoded a second time.
+2. **Exit status — three outcomes, and only total failure is retried.** `0` when every prediction station stored a
+   reading for the expected date; `2` when at least one station was stored and at least one prediction station is
+   missing or failed; `1` when nothing could be fetched at all. `retry_command()` in the resilient script currently
+   retries any non-zero result three times, which is wasted work when the cause is that upstream has no reading yet, so
+   it gains a non-retryable code: `2` reports and continues without retrying, `1` still retries. Two existing obstacles
+   have to be cleared for any of this to be observable: `fetch_latest_river_data()` catches every request exception and
+   returns `[]`, and `common_options.updated_func` in `src/flood_forecaster_cli/commands/common.py` calls
+   `function(*args, **kwargs)` without returning its value, so a command's return code is discarded today. Signal
+   through `ctx.exit(n)` rather than relying on a return value.
+3. **The shared chart parser gets its own module.** A new `src/flood_forecaster/data_ingestion/swalim/chart_api.py`
+   owns the POST, the `otherDetails.stationName` verification, and the JSON-to-`Dict[date, Optional[float]]` parse
+   including the year shift, leap-day handling and current-year precedence. `fetch_river_data_from_chart_api()` (CSV
+   frame, for the export command) and `fetch_from_chart_api()` in `scripts/backfill/fill_river_data_gaps.py` both become
+   thin wrappers over it. `river_level_api.py` is already over 700 lines, and the leap-day/year-shift/precedence rules
+   exist in two copies today; a third copy in the daily path guarantees they drift. Share the parser, **not** the write
+   policy — daily ingestion wants a bounded window and `insert_river_data()`, backfill wants full history and its own
+   insert-only semantics.
+4. **Endpoint configuration — one optional key with a code default.** Add `swalim_graph_api_url` to `[river_data]` in
+   `config/config.ini` (and to `src/tests/mock_config.ini`), read with a fallback so an older config file keeps working:
+   a missing key resolves to the documented default rather than raising. It must not be *required*, because
+   `config/config.ini` is baked into the image by `COPY . saadaal-flood-forecaster` in the `Dockerfile` — it is not
+   templated, env-substituted or mounted — so a required key would break every running container until the next
+   redeploy. This retires the `FIXME` on `swalim_api_url.replace("/levels", "/graph")`.
+5. **Null readings — log the distinction, do not persist it yet.** A null `readingValue` continues to be stored as a
+   NULL `level_m`, exactly as today, but the per-station log and the run summary count "upstream reported no reading"
+   separately from "the fetch failed". Persisting the difference so repair passes can learn from it needs a
+   representation that does not exist yet; that is DATA-010's job and it stays there. No schema change in this item.
+6. **Station-id authority is settled by measurement, so this item no longer waits on DATA-006.** Verified 2026-10-06:
+   `data/static/station-metadata.csv` `id`, `river_station_metadata.swalim_internal_id`, `public.station.id` and the
+   live `/rivers/graph` `station_id` agree for all seven stations (`Luuq` 1, `Dollow` 2, `Bualle` 3, `Belet Weyne` 4,
+   `Bulo Burti` 5, `Jowhar` 6, `Bardheere` 17), and the `indicator` thresholds returned live match both the CSV and the
+   database row for row. So there is no conflict to resolve. This item keeps the static CSV as the resolver it already
+   is and adds a reconciliation check that reports divergence between the CSV, the database and the live response.
+   Choosing a single owner remains DATA-006's work; the check is what makes deferring it safe.
+
+**Prerequisite to confirm before this ships:** DATA-005's unique constraint must already be applied to the target
+database, or the per-station upsert fails outright with "there is no unique or exclusion constraint matching the ON
+CONFLICT specification". The 2026-09-30 snapshot does not have it, but it was dumped at 12:37 that day, about seven
+hours before commit `7edeca8`, so it is not evidence either way. Confirm with
+`db-snapshot/04-apply-river-level-constraint.sh`, which previews and writes nothing unless `--apply` is passed.
+
 **This has now happened in production.** On 2026-05-12 SWALIM inserted a new station, `Deefow`, into the
 `maps-data-grid` table on <https://frrims.faoswalim.org/rivers/levels>. That pushed `Jowhar` from row 7 to row 8, where
 `df.head(7)` discards it. Jowhar river levels stopped being ingested that day and Jowhar predictions stopped 30 days
@@ -271,6 +325,26 @@ later, when the last reading aged out of the inference lag window. The outage we
   through 2026-05-11 and 6 per day from 2026-05-12, with `Jowhar` the only one absent.
 - `Deefow` is not present in `data/static/station-metadata.csv`, `flood_forecaster.river_station_metadata`, or
   `public.station`, so no station inventory would have flagged its arrival.
+- **Still broken as at 2026-10-06, and the table has grown again.** The live page now returns **nine** rows:
+  `Dollow, Luuq, Bardheere, Bualle, Belet Weyne, Deefow, Bulo Burti, Jowhar`, followed by a free-text footnote row whose
+  text lands in every column. Running the real inventory match against `df.head(7)` of today's page still yields six
+  ingested stations with `Jowhar` the only one missing, even though row 8 carries a valid `4.50` for today. Backfill
+  repaired the stored history; the daily path was never fixed. The footnote row also means any inventory-discovery check
+  has to reject non-station rows, or it will report the disclaimer as a new station.
+- **The previous-year-driven loop silently drops current-year readings, so this is a redesign and not just a `FIXME`.**
+  `fetch_river_data_from_chart_api()` iterates `data["previous_year"]["gaugeReadingList"]` on the standing comment
+  `# ASSUMPTION: previous year data has an entry for all dates`. That assumption is false. Measured live on 2026-10-06,
+  current-year readings that the loop can never emit because the same day-month is absent from the previous year:
+  **Bardheere 68 of 275, Bualle 29 of 272, Luuq 1 of 279** (`Dollow`, `Belet Weyne`, `Bulo Burti` and `Jowhar` lose
+  none, their previous year being complete at 364–365 entries against Bardheere's 291 and Bualle's 329). The new path
+  must iterate the current-year list and treat the previous year as an optional enrichment.
+- The structure guard is not merely weak, it is inverted:
+  `if "gaugeReadingList" not in data and "previous_year" not in data and "gaugeReadingList" not in data["previous_year"]`
+  uses `and` where it means `or`, and dereferences `data["previous_year"]` inside the guard meant to protect it, so a
+  response missing `previous_year` raises `KeyError` rather than the intended `ValueError`. Separately
+  `current_year = next(iter(current_year_data_by_date.keys()))` raises `StopIteration` on an empty `gaugeReadingList`.
+- **No request in this module sets a timeout.** Tolerable for one GET; for seven serial POSTs inside a cron job it is a
+  hang risk, and it already hangs the test suite. Every request in the new path takes an explicit timeout.
 - `fetch_river_data_from_chart_api()` is unaffected: it POSTs to `/rivers/graph` with an explicit `station_id` and the
   response self-identifies via `otherDetails.stationName`. For Jowhar it returned 134/134 days of the outage window.
 - The chart endpoint URL is derived by string replacement, `swalim_api_url.replace("/levels", "/graph")`, with a
@@ -286,27 +360,53 @@ later, when the last reading aged out of the inference lag window. The outage we
 - [ ] The daily river ingestion fetches per station by explicit `station_id` and verifies that the returned
       `otherDetails.stationName` matches the requested station before anything is stored; `head(7)` and row-position
       matching are removed.
-- [ ] Endpoint URLs are explicit configuration rather than string replacement, retiring the `FIXME`.
-- [ ] The station-id mapping has one authoritative source, consistent with the DATA-006 decision.
+- [ ] All seven inventory stations are fetched and stored, so the history stays complete, but only the five prediction
+      stations (`Belet Weyne`, `Bulo Burti`, `Jowhar`, `Dollow`, `Luuq`) drive the actionable warning and the exit
+      status. The five are derived from the configured station mapping rather than listed again in code (decision 1).
+- [ ] Reading extraction is driven by the **current-year** `gaugeReadingList`; the previous year is optional
+      enrichment, never the iteration source. A station whose previous year is short (Bardheere, Bualle) loses no
+      current-year readings.
+- [ ] Endpoint URLs come from configuration, retiring the `.replace("/levels", "/graph")` `FIXME`. The new
+      `swalim_graph_api_url` key is optional with a code default, so a deployed `config/config.ini` without it still
+      works; `src/tests/mock_config.ini` gains it in the same change (decision 4).
+- [ ] The shared chart parsing lives in one module, `src/flood_forecaster/data_ingestion/swalim/chart_api.py`, with the
+      existing CSV-frame function and `scripts/backfill/fill_river_data_gaps.py` as wrappers over it. Write policy stays
+      separate per caller (decision 3).
+- [ ] The CSV `id`, `river_station_metadata.swalim_internal_id` and the live `indicator` thresholds are reconciled and
+      divergence is reported; verified equal for all seven stations on 2026-10-06, so this check should be silent on day
+      one. Picking a single owner stays with DATA-006 (decision 6).
 - [ ] The HTML levels page is retained only as an inventory-discovery check: it reports stations that are new (such as
-      `Deefow`), renamed, or no longer listed, and never feeds stored readings.
-- [ ] A station present in the configured inventory but absent from the upstream response logs an actionable warning
-      and is reflected in the command's exit status.
-- [ ] Fetch failures and malformed responses produce actionable logs and non-success exit status where appropriate.
+      `Deefow`), renamed, or no longer listed, rejects non-station rows such as the trailing footnote, and never feeds
+      stored readings.
+- [ ] A prediction station absent from the upstream response logs an actionable warning. Non-functional stations
+      (`Bardheere`, `Bualle`) are reported at a lower level and never fail the run.
+- [ ] Exit status is `0` for a complete prediction set, `2` for partial, `1` when nothing could be fetched;
+      `retry_command()` retries `1` but not `2`; `fetch_latest_river_data()` stops swallowing every exception; and
+      `common_options` no longer discards the command's result (decision 2).
+- [ ] Every outbound request sets an explicit timeout.
+- [ ] Fetch failures and malformed responses produce actionable logs, including the inverted structure guard and the
+      `StopIteration` on an empty `gaugeReadingList`.
 - [ ] Leap years and missing `previous_year`/`gaugeReadingList` structures are handled safely.
-- [ ] A null `readingValue` is recorded as "no reading upstream" rather than as a fetch failure or a gap; see DATA-010.
-- [ ] Repeated daily runs are idempotent, which requires DATA-005.
-- [ ] The flood thresholds returned in the chart response (`indicator.moderateRiskLevelVal`, `highRiskLevelVal`,
-      `bankFullVal`) are compared against stored station metadata and divergence is reported; see DATA-006.
-- [ ] Fixture tests cover a station-name mismatch, an empty `gaugeReadingList`, a missing `previous_year`, null
-      readings, malformed JSON, leap day, and — for the retained discovery check — an eight-row HTML table with a new
-      station inserted above `Jowhar`.
+- [ ] A null `readingValue` is logged and counted as "no reading upstream", distinct from a fetch failure, but is still
+      stored as a NULL `level_m`; persisting the distinction stays with DATA-010 (decision 5).
+- [ ] Repeated daily runs are idempotent, which requires DATA-005's constraint to be applied to the target database
+      first — confirm with `db-snapshot/04-apply-river-level-constraint.sh` before deploying.
+- [ ] Test scaffolding is created: a fixture directory with captured `/rivers/graph` JSON and `maps-data-grid` HTML, a
+      decision on `responses`/`requests-mock` versus `unittest.mock.patch`, the missing
+      `river_stations_metadata_path` key added to `src/tests/mock_config.ini`, and the `[testenv:test-integration]`
+      section that `tox.ini` lists in `envlist` but does not define.
+- [ ] Fixture tests cover a station-name mismatch, an empty `gaugeReadingList`, a missing `previous_year`, a short
+      previous year that would hide current-year readings, null readings, malformed JSON, leap day, a request timeout,
+      and — for the retained discovery check — today's nine-row HTML table with `Deefow` above `Jowhar` and a trailing
+      footnote row.
+- [ ] The existing `test_fetch_latest_river_data` is replaced: it asserts the `len(...) == 7` behaviour this item
+      removes, and it is marked `integration_db` when it needs network rather than PostgreSQL.
 - [ ] `docs/components/data-ingestion.md` describes the new source precedence and the HTML page's reduced role.
 
-**Related:** DATA-005 (prerequisite for idempotent daily writes; `Done` as at 2026-09-30), DATA-006 (station identity and
-thresholds), DATA-009
-(consumes the chart endpoint as its repair source), DATA-010 (null-reading semantics), RISK-005 (detection and
-alerting).
+**Related:** DATA-005 (prerequisite for idempotent daily writes; `Done` as at 2026-09-30, constraint deployment to be
+confirmed), DATA-006 (station identity and thresholds; **no longer blocking**, see decision 6), DATA-009
+(consumes the chart endpoint as its repair source, and shares the five-station reference set from decision 1),
+DATA-010 (null-reading semantics), RISK-005 (detection and alerting).
 
 ### DATA-005 — Enforce historical river-level uniqueness
 
@@ -392,9 +492,24 @@ exist. Thresholds and station identifiers can diverge.
 
 **Evidence:**
 
-- `get_river_stations_static()` and TODOs in `src/flood_forecaster/data_model/river_station.py`.
-- `river_station_metadata` in `sql/database_bootstrap.sql`.
-- Static files `station-metadata.csv` and `river_stations_metadata.csv` have different roles/shapes.
+- `get_river_stations_static()` and TODOs in `src/flood_forecaster/data_model/river_station.py`. Note it parses the CSV
+  by positional index (`row[0]`, `row[1]`, `row[3]`…, skipping `row[2]`), so column order is load-bearing and a
+  reordered file mis-parses silently.
+- `river_station_metadata` in `sql/database_bootstrap.sql`. No seed `INSERT` exists anywhere in `sql/`; the table is
+  populated out of band, and `scripts/backfill/fill_river_data_gaps.py` is the only code that reads
+  `swalim_internal_id`. Nothing under `src/` reads it, and the `RiverStationMetadata` model the TODO refers to does not
+  exist.
+- Static files `station-metadata.csv` and `river_stations_metadata.csv` have different roles/shapes. Only the former is
+  referenced by `config.ini`; the latter carries SWALIM station codes (`JB001`, `SH004`…) and no numeric id, and is the
+  seed shape for the database table.
+- **The divergence is latent, not actual — measured 2026-10-06.** All four candidate sources agree for all seven
+  stations: `station-metadata.csv` `id`, `river_station_metadata.swalim_internal_id`, `public.station.id` and the live
+  `/rivers/graph` `station_id` are identical (`Luuq` 1, `Dollow` 2, `Bualle` 3, `Belet Weyne` 4, `Bulo Burti` 5,
+  `Jowhar` 6, `Bardheere` 17), and the thresholds match row for row between the CSV, the database
+  (`moderate_flood_risk_m`/`high_flood_risk_m`/`bankfull_m`) and the live `indicator` block. The four remaining database
+  rows (`Afgoi`, `Audegle`, `Kaitoi`, `Mahadey Weyne`) have a NULL `swalim_internal_id` and are not operational. So this
+  item is about preventing future drift, not repairing present damage — which is why DATA-004 can ship a reconciliation
+  check and leave the ownership choice here.
 
 **Done when:**
 
@@ -458,7 +573,11 @@ daily job.
 
 **Done when:**
 
-- [ ] The configured production station list is the reference for which stations must have a complete window.
+- [ ] The configured production station list is the reference for which stations must have a complete window. **Settled
+      by DATA-004 decision 1 (2026-10-06): that list is the five prediction stations** — `Belet Weyne`, `Bulo Burti`,
+      `Jowhar`, `Dollow`, `Luuq` — not the seven in `station-metadata.csv`. `Bardheere` and `Bualle` have no model, no
+      rows in `predicted_river_level`, `status = 'Non Functional'`, and physically broken gauges, so a completeness
+      requirement over them would warn every day about something nothing consumes. Both are still ingested and stored.
 - [ ] After ingestion and before inference, the pipeline verifies per station that every date in the lag window is
       present with a non-null level.
 - [ ] A station with an incomplete window triggers repair from the cheapest available source, in a documented precedence
