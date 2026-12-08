@@ -254,7 +254,7 @@ date and `max_date + one day` logic.
 ### DATA-004 — Replace positional SWALIM scraping with per-station fetches
 
 - **Priority:** P1 (raised from P2 on 2026-09-22: this is no longer hypothetical, see below)
-- **Status:** Open — deployed 2026-12-07 (PR #112, merge `2c38802`), awaiting production verification of Jowhar
+- **Status:** Open — code done and deployed 2026-12-07 (PR #112, merge `2c38802`); production verification day 1 of 3 passed 2026-12-08
 - **Issue/PR:** #112
 
 **Client request, 2026-12-08:** the December hackathon requirements document asks to restore Jowhar forecasts (stopped
@@ -375,54 +375,55 @@ later, when the last reading aged out of the inference lag window. The outage we
 
 **Done when:**
 
-- [ ] The daily river ingestion fetches per station by explicit `station_id` and verifies that the returned
+- [x] The daily river ingestion fetches per station by explicit `station_id` and verifies that the returned
       `otherDetails.stationName` matches the requested station before anything is stored; `head(7)` and row-position
       matching are removed.
-- [ ] All seven inventory stations are fetched and stored, so the history stays complete, but only the five prediction
+- [x] All seven inventory stations are fetched and stored, so the history stays complete, but only the five prediction
       stations (`Belet Weyne`, `Bulo Burti`, `Jowhar`, `Dollow`, `Luuq`) drive the actionable warning and the exit
       status. The five are derived from the configured station mapping rather than listed again in code (decision 1).
-- [ ] Reading extraction is driven by the **current-year** `gaugeReadingList`; the previous year is optional
+- [x] Reading extraction is driven by the **current-year** `gaugeReadingList`; the previous year is optional
       enrichment, never the iteration source. A station whose previous year is short (Bardheere, Bualle) loses no
       current-year readings.
-- [ ] Endpoint URLs come from configuration, retiring the `.replace("/levels", "/graph")` `FIXME`. The new
+- [x] Endpoint URLs come from configuration, retiring the `.replace("/levels", "/graph")` `FIXME`. The new
       `swalim_graph_api_url` key is optional with a code default, so a deployed `config/config.ini` without it still
       works; `src/tests/mock_config.ini` gains it in the same change (decision 4).
-- [ ] The shared chart parsing lives in one module, `src/flood_forecaster/data_ingestion/swalim/chart_api.py`, with the
+- [x] The shared chart parsing lives in one module, `src/flood_forecaster/data_ingestion/swalim/chart_api.py`, with the
       existing CSV-frame function and `scripts/backfill/fill_river_data_gaps.py` as wrappers over it. Write policy stays
       separate per caller (decision 3).
-- [ ] The CSV `id`, `river_station_metadata.swalim_internal_id` and the live `indicator` thresholds are reconciled and
+- [x] The CSV `id`, `river_station_metadata.swalim_internal_id` and the live `indicator` thresholds are reconciled and
       divergence is reported; verified equal for all seven stations on 2026-10-06, so this check should be silent on day
       one. Picking a single owner stays with DATA-006 (decision 6).
-- [ ] The HTML levels page is retained only as an inventory-discovery check: it reports stations that are new (such as
+- [x] The HTML levels page is retained only as an inventory-discovery check: it reports stations that are new (such as
       `Deefow`), renamed, or no longer listed, rejects non-station rows such as the trailing footnote, and never feeds
       stored readings.
-- [ ] A prediction station absent from the upstream response logs an actionable warning. Non-functional stations
+- [x] A prediction station absent from the upstream response logs an actionable warning. Non-functional stations
       (`Bardheere`, `Bualle`) are reported at a lower level and never fail the run.
-- [ ] Exit status is `0` for a complete prediction set, `2` for partial, `1` when nothing could be fetched;
+- [x] Exit status is `0` for a complete prediction set, `2` for partial, `1` when nothing could be fetched;
       `retry_command()` retries `1` but not `2`; `fetch_latest_river_data()` stops swallowing every exception; and
       `common_options` no longer discards the command's result (decision 2).
-- [ ] Every outbound request sets an explicit timeout.
-- [ ] Fetch failures and malformed responses produce actionable logs, including the inverted structure guard and the
+- [x] Every outbound request sets an explicit timeout.
+- [x] Fetch failures and malformed responses produce actionable logs, including the inverted structure guard and the
       `StopIteration` on an empty `gaugeReadingList`.
-- [ ] Leap years and missing `previous_year`/`gaugeReadingList` structures are handled safely.
-- [ ] A null `readingValue` is logged and counted as "no reading upstream", distinct from a fetch failure, but is still
+- [x] Leap years and missing `previous_year`/`gaugeReadingList` structures are handled safely.
+- [x] A null `readingValue` is logged and counted as "no reading upstream", distinct from a fetch failure, but is still
       stored as a NULL `level_m`; persisting the distinction stays with DATA-010 (decision 5).
-- [ ] Repeated daily runs are idempotent, which requires DATA-005's constraint to be applied to the target database
+- [x] Repeated daily runs are idempotent, which requires DATA-005's constraint to be applied to the target database
       first — confirm with `db-snapshot/04-apply-river-level-constraint.sh` before deploying.
-- [ ] Test scaffolding is created: a fixture directory with captured `/rivers/graph` JSON and `maps-data-grid` HTML, a
+- [x] Test scaffolding is created: a fixture directory with captured `/rivers/graph` JSON and `maps-data-grid` HTML, a
       decision on `responses`/`requests-mock` versus `unittest.mock.patch`, the missing
       `river_stations_metadata_path` key added to `src/tests/mock_config.ini`, and the `[testenv:test-integration]`
       section that `tox.ini` lists in `envlist` but does not define.
-- [ ] Fixture tests cover a station-name mismatch, an empty `gaugeReadingList`, a missing `previous_year`, a short
+- [x] Fixture tests cover a station-name mismatch, an empty `gaugeReadingList`, a missing `previous_year`, a short
       previous year that would hide current-year readings, null readings, malformed JSON, leap day, a request timeout,
       and — for the retained discovery check — today's nine-row HTML table with `Deefow` above `Jowhar` and a trailing
       footnote row.
-- [ ] The existing `test_fetch_latest_river_data` is replaced: it asserts the `len(...) == 7` behaviour this item
+- [x] The existing `test_fetch_latest_river_data` is replaced: it asserts the `len(...) == 7` behaviour this item
       removes, and it is marked `integration_db` when it needs network rather than PostgreSQL.
-- [ ] `docs/components/data-ingestion.md` describes the new source precedence and the HTML page's reduced role.
+- [x] `docs/components/data-ingestion.md` describes the new source precedence and the HTML page's reduced role.
 - [ ] Production verification after the 2026-12-07 deployment: Jowhar has a stored reading in
       `historical_river_level` and a row in `predicted_river_level` on 3 consecutive production days, checked
       read-only by the owner, with the query and result recorded here.
+      - 2026-12-08: owner saw a Jowhar prediction (target date 2026-12-14) on the production dashboard, the first since 2026-11-03. Day 1 of 3; query result still to record.
 
 **Related:** DATA-005 (prerequisite for idempotent daily writes; `Done` as at 2026-09-30, constraint deployment to be
 confirmed), DATA-006 (station identity and thresholds; **no longer blocking**, see decision 6), DATA-009
