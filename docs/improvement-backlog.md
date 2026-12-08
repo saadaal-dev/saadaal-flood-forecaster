@@ -12,6 +12,10 @@ Items that originate in a research session cite their measurements rather than r
 [`studies/`](studies/), which is dated and not rewritten as the system changes — currently
 [June 2026 improvement studies](studies/2026-06-improvement-studies.md).
 
+Client requests from the 2026-12-08 meeting (Mustafa, Jamal, Sakaria) and the client's December 2026 hackathon
+requirements document are recorded as **Client request, 2026-12-08** in the items they affect. Dashboard requests live
+in `saadaal-collab/docs/backlog.md` and AI-reporting requests in `saadaal-scripts/docs/backlog.md`.
+
 ## How to use this backlog
 
 ### Status
@@ -65,10 +69,11 @@ Items that originate in a research session cite their measurements rather than r
 | SENS-001 | P2       | Sensors              | Validate sensor coverage before enablement                  | Open   |
 | SENS-002 | P1       | Sensors              | Make missing sensor rainfall fall back safely               | Open   |
 | SENS-003 | P2       | Sensors              | Resolve zero, negative, cadence, and timezone semantics     | Open   |
-| SENS-004 | P3       | Sensors              | Decide whether to support IoT water-level readings          | Open   |
+| SENS-004 | P2       | Sensors              | Decide whether to support IoT water-level readings          | Open   |
 | SENS-005 | P2       | Sensors              | Validate mapping quality and duplicate labels               | Open   |
 | SENS-006 | P1       | Sensors              | Add direct inference-merge tests                            | Open   |
 | SENS-007 | P2       | Sensors              | Decide the weather-sensor rainfall position                  | Open   |
+| SENS-008 | P2       | Sensors              | Keep one partner-sensor inventory with active status        | Open   |
 | RISK-001 | P1       | Risk                 | Recalculate risk when predictions change                    | Open   |
 | RISK-002 | P1       | Alerts               | Correct reference-date versus target-date display           | Open   |
 | RISK-003 | P2       | Alerts               | Make alert policy and freshness handling configurable       | Open   |
@@ -95,6 +100,7 @@ Items that originate in a research session cite their measurements rather than r
 | OPS-002  | P2       | Operations           | Define retention, backup, and log-rotation policy           | Open   |
 | OPS-003  | P2       | Operations           | Make local PostgreSQL initialization production-like        | Open   |
 | OPS-004  | P2       | Operations           | Make scheduling timezone explicit                           | Open   |
+| OPS-005  | P1       | Operations           | Re-run missed predictions automatically after an outage     | Open   |
 | TEST-001 | P2       | Testing              | Complete the advertised tox integration environment         | Open   |
 | DX-001   | P3       | Developer experience | Simplify and verify installation workflow                   | Open   |
 | DOC-002  | P3       | Documentation        | Automate documentation consistency checks                   | Open   |
@@ -115,6 +121,9 @@ attacker to impersonate an upstream service and alter model inputs.
 - `fetch_openmeteo_data()` in `src/flood_forecaster/data_ingestion/openmeteo/common.py` passes `verify=False`.
 - SWALIM GET and POST requests in `src/flood_forecaster/data_ingestion/swalim/river_level_api.py` pass `verify=False`.
 - The active warning is documented in `docs/high-level-design.md` and `docs/components/data-ingestion.md`.
+- **Re-checked 2026-12-08 on `origin/main` (`2c38802`):** PR #112 (DATA-004) removed `verify=False` from
+  `river_level_api.py` and a unit test asserts it stays out. The Open-Meteo bypass in `openmeteo/common.py` line 22
+  remains, so this item is still open. Selected as a backend Must for the December 2026 hackathon.
 
 **Done when:**
 
@@ -172,6 +181,10 @@ assumptions. Date truncation near midnight can assign data to the wrong day.
 - **Priority:** P1
 - **Status:** Open
 - **Issue/PR:** —
+
+**Client request, 2026-12-08:** "No forecasts from incomplete data" in the December hackathon requirements document:
+when too many days of river data are missing, the system reports "not enough data" instead of a risk level. That is
+the maximum-gap rule below; the dashboard side is `saadaal-collab` backlog `DASH-002`.
 
 **Problem:** Different loaders warn, forward-fill, zero-fill, or continue on missing dates. Some strict checks are
 commented out, making model-input quality dependent on the call path.
@@ -241,8 +254,13 @@ date and `max_date + one day` logic.
 ### DATA-004 — Replace positional SWALIM scraping with per-station fetches
 
 - **Priority:** P1 (raised from P2 on 2026-09-22: this is no longer hypothetical, see below)
-- **Status:** Open
-- **Issue/PR:** —
+- **Status:** Open — deployed 2026-12-07 (PR #112, merge `2c38802`), awaiting production verification of Jowhar
+- **Issue/PR:** #112
+
+**Client request, 2026-12-08:** the December hackathon requirements document asks to restore Jowhar forecasts (stopped
+after 2026-11-03), fill the missed days and make sure it cannot stop silently again. The fix is this item; filling the
+missed days is DATA-009 plus OPS-005, and "not silently" is RISK-005. This item stays `Open` until Jowhar has a stored
+reading and a prediction on consecutive production days after the deployment.
 
 **Problem:** Latest-level ingestion depends on the first seven HTML rows; chart history derives an endpoint by string
 replacement and skips leap-day conversion failures. Upstream format changes can silently reduce coverage.
@@ -402,6 +420,9 @@ later, when the last reading aged out of the inference lag window. The outage we
 - [ ] The existing `test_fetch_latest_river_data` is replaced: it asserts the `len(...) == 7` behaviour this item
       removes, and it is marked `integration_db` when it needs network rather than PostgreSQL.
 - [ ] `docs/components/data-ingestion.md` describes the new source precedence and the HTML page's reduced role.
+- [ ] Production verification after the 2026-12-07 deployment: Jowhar has a stored reading in
+      `historical_river_level` and a row in `predicted_river_level` on 3 consecutive production days, checked
+      read-only by the owner, with the query and result recorded here.
 
 **Related:** DATA-005 (prerequisite for idempotent daily writes; `Done` as at 2026-09-30, constraint deployment to be
 confirmed), DATA-006 (station identity and thresholds; **no longer blocking**, see decision 6), DATA-009
@@ -543,6 +564,10 @@ inconsistent APIs and caller behavior.
 - **Status:** Open
 - **Issue/PR:** —
 
+**Client request, 2026-12-08:** "Automatic recovery after an outage" in the December hackathon requirements document:
+when a source comes back, the missed days are collected without manual work. This item repairs the readings;
+re-running the missed predictions is OPS-005.
+
 **Problem:** The pipeline treats river ingestion as "did the fetch return anything", but inference needs something
 stricter: a **complete trailing window per station**. `river_station_lag_days = [1, 3, 7, 14, 30]` means every
 prediction consumes the level at t-1, t-3, t-7, t-14 and t-30, so one missing day degrades five separate future
@@ -652,6 +677,10 @@ deliberately per use: amount accuracy for modelling, occurrence accuracy for ale
   consumption but requires an account for historical series. SWALIM datasets were judged unreliable and are monthly.
 - No reference to ClimateSERV, CHIRPS, ERA5, ECMWF, or Copernicus exists anywhere in the repository, on any branch, as
   at 2026-09-28.
+- **New candidate, client request 2026-12-08:** FAO SWALIM station and IoT data published at
+  <https://climseries.faoswalim.org/station/data/groups/>. The client states it is separate from the SWALIM datasets
+  judged unreliable above and asks for the two to be compared. Its cadence, coverage and terms are not yet known; it is
+  assessed under DATA-012.
 
 **Done when:**
 
@@ -687,9 +716,22 @@ fact.
   Open-Meteo data. A third source must not repeat that failure.
 - The June 2026 session listed "add new data sources to pipeline" as a next step without specifying provenance or
   precedence.
+- **Client request, 2026-12-08 (meeting notes and December hackathon requirements document):** agree a short list of
+  new sources ranked by value and effort and add the first one; two sources are named: **GloFAS** (Copernicus global
+  river discharge forecasts, "explore how we can get data from GloFAS and improve the flood prediction") and **more
+  SWALIM data**, the station and IoT data at <https://climseries.faoswalim.org/station/data/groups/> (API or scrape,
+  usage terms, compared with the SWALIM source flagged unreliable). GloFAS is a river-flow source, not rainfall, so it
+  also feeds ML-007 as a candidate feature. No reference to GloFAS or `climseries` exists in the repository as at
+  2026-12-08.
 
 **Done when:**
 
+- [ ] A shortlist (GloFAS, SWALIM climseries, and the DATA-011 candidates) is scored on value, access, effort and terms,
+      and agreed with the client; for climseries it states API or scrape and the usage terms.
+- [ ] GloFAS: access path (account, API, licence) and the grid points nearest the five prediction stations are
+      documented, and its forecast is compared with SWALIM levels at those stations before any model use.
+- [ ] Any new table is a reviewed migration in `sql/`, approved by the owner before it reaches production; access keys
+      only as deployment secrets.
 - [ ] Each stored rainfall value records which source produced it.
 - [ ] Source precedence and fallback are configuration, not implicit merge order, and a missing preferred source does
       not silently substitute another without a log line.
@@ -772,6 +814,11 @@ zero-fill a location, then let that synthetic value override valid Open-Meteo da
 **Problem:** Zero rainfall is discarded as a sentinel, values from `-100` to below zero survive cleaning,
 `precipitation_hours` is a row count rather than measured hours, and UTC grouping ignores device-local date/time.
 
+**Evidence, client meeting 2026-12-08:** Jamal: sensors send files to an FTP server on the production host and a
+script loads them into the database; the water-level sensor files are "in a different kind of file format". That
+loader is not in this repository (`public.sensor_readings` is written by the Shaqodoon application), so the formats
+and the loader code have not been inspected. See SENS-004.
+
 **Done when:**
 
 - [ ] Device owners confirm units, valid ranges, zero semantics, cadence, duplicate behavior, and timestamp timezone.
@@ -782,15 +829,34 @@ zero-fill a location, then let that synthetic value override valid Open-Meteo da
 
 ### SENS-004 — Decide whether to support IoT water-level readings
 
-- **Priority:** P3
+- **Priority:** P2 (raised from P3 on 2026-12-08: the client asked for the water-level data to be processed)
 - **Status:** Open
 - **Issue/PR:** —
 
 **Problem:** The inventory lists water-level sensors, but the integration only queries rainfall and does not connect IoT
 water levels to river features. This is either a missing feature or potentially misleading inventory scope.
 
+**Evidence, client meeting 2026-12-08:**
+
+- Abdulkadir Mustafa: four installed sites, automatic weather stations at Afgooye and Baidoa and water-level sensors on
+  two boreholes at Baidoa and Elbarde (livestock water shortage). No data has arrived "for a while"; a World Vision team
+  could not reach the sites because of local conflict. The sensors are **offline**, not misconfigured, as far as is
+  known.
+- Jamal: the files these sensors sent before going offline are already on the server (FTP upload, then a script loads
+  them into the database), in a different file format from the rainfall files. He asks volunteers to process that data
+  now, so it is ready when the sensors come back.
+- The tracked inventory already lists `BAIDOA_MOH` and `MOH_EBW1` as water-level sensors
+  (`docs/sensor-readings-integration.md`). Where the FTP files live, their format, and whether any reached
+  `public.sensor_readings` are **not known** from this repository; only the owner can check the server.
+
 **Done when:**
 
+- [ ] The owner confirms, read-only on the server, the FTP directory, the date range and count of water-level files
+      per site, and whether any rows are in `public.sensor_readings`; a copy of the files (not the server) is given to
+      volunteers.
+- [ ] Each file format is documented (columns, units, timestamp timezone, site id) with one sample per format.
+- [ ] A local parser turns each format into one tidy table (site, timestamp, level, unit) with tests on the samples;
+      nothing is written to production.
 - [ ] Product/data owners decide whether IoT water-level data is in scope.
 - [ ] If in scope, units, calibration, station identity, quality controls, and SWALIM fallback/precedence are designed
   and tested.
@@ -879,6 +945,39 @@ all, because continuing to harden a feature that degrades predictions is the mor
 
 **Related:** SENS-001 (coverage validation, same root finding), SENS-002 (merge safety if retained), DATA-011 (the source
 comparison this decision belongs to), RISK-007 (the other consumer of sensor rainfall).
+
+### SENS-008 — Keep one partner-sensor inventory with active status
+
+- **Priority:** P2
+- **Status:** Open
+- **Issue/PR:** —
+
+**Problem:** There is no single list of partner sensors saying which are active, where they are and how far they are
+from the river stations. The tracked inventory has three mapped sites; the client's spreadsheet lists many more with
+status filled in for only a few; the dashboard sensor map hard-codes its stations. Every consumer (SENS-001 coverage,
+SENS-005 mapping, the dashboard map) needs the same table.
+
+**Evidence:**
+
+- December hackathon requirements document (client, 2026-12-08): "Confirm which of the 21 World Vision sensors are
+  active, with their location and distance to the river stations, kept in one table", and "All sensors on the map ...
+  read from one sensor table so the map updates automatically".
+- Client spreadsheet `Ground water sensors and AWS sites (1).xlsx` (owner's copy): 52 rows, status filled for 2.
+- `saadaal-collab` sensor map (`origin/preprod`, commit `444636f`, `src/components/sensor-data/SensorStationsMap.vue`)
+  reads a hard-coded `SENSOR_STATIONS` list.
+- Meeting 2026-12-08: the Baidoa and Elbarde water-level sensors are offline (see SENS-004), so "active" must be a
+  recorded status with a date, not assumed.
+
+**Done when:**
+
+- [ ] The client confirms which of the 21 World Vision sensors are active; each row has ID, name, owner, type, GPS,
+      status, status date, and distance to the nearest prediction station.
+- [ ] The table lives in one place (a static file in this repository, or a database table via an owner-approved
+      migration) and SENS-001, SENS-005 and the dashboard read it.
+- [ ] A validation check rejects duplicate IDs and conflicting coordinates (shares SENS-005's rule).
+- [ ] `docs/sensor-readings-integration.md` points to the table as the inventory of record.
+
+**Related:** SENS-001, SENS-004, SENS-005, `saadaal-collab` backlog `SENS-MAP-001` (the map that reads this table).
 
 ## Risk assessment and alerts
 
@@ -988,6 +1087,13 @@ predictions indefinitely while monitoring stays green. Jowhar stopped on 2026-06
 later by manual inspection, not by any alert (see DATA-004 for the root cause). Sentry did record the resulting
 inference error every day, but no alert rule turned it into a notification (see evidence).
 
+**Client request and owner notes, 2026-12-08:** the December hackathon requirements document asks that "a named person
+is warned within a day when a station's data or forecast stops, naming the station", "self heal on flood predictions
+and improve alerting when a generation fails", and that the dashboard "clearly marks a station whose data or forecast
+has stopped". The owner's meeting note: "Dashboard: show when a prediction fails". The dashboard can only show a
+failure the pipeline records, and today a failed station inference leaves no row anywhere (`predicted_river_level` has
+no failure state and `created_at` is NULL). The display is `saadaal-collab` backlog `DASH-002`; self-healing is OPS-005.
+
 **Evidence:**
 
 - `alert.py` checks `db_client.get_max_date(PredictedRiverLevel)` across all locations, with no `GROUP BY`
@@ -1033,6 +1139,11 @@ inference error every day, but no alert rule turned it into a notification (see 
 - [ ] A test or a documented manual check confirms one simulated stale station produces exactly one Sentry event that
       names the station.
 - [ ] Tests cover one station stale with the rest healthy, all stations stale, and an empty prediction table.
+- [ ] Each daily run records per prediction station: last reading date, last successful prediction date, and the
+      outcome of today's attempt (`ok`, `not enough data`, `failed` + reason), in a place the dashboard can read (for
+      example a run-status table or view). The schema is an owner-approved migration; the replay of the November Jowhar
+      stop shows Jowhar `failed` from the first day.
+- [ ] The recipient (a named person) is agreed with the client and recorded in the operations documentation.
 - [ ] Operations documentation states the per-station thresholds and the response procedure.
 
 **Note on source selection (informs DATA-004):** `public.station_river_data` kept Jowhar flowing throughout the outage,
@@ -1416,6 +1527,11 @@ errors without a final failure status.
 - **Status:** Open
 - **Issue/PR:** —
 
+**Client request, 2026-12-08:** December hackathon requirements document, "Improve the flood model at all five
+stations": test rainfall build-up and river-level change at Belet Weyne, Bulo Burti, Jowhar, Dollow and Luuq against
+today's model; the live model changes only if results are better. GloFAS discharge (DATA-012) is a candidate input once
+its access is confirmed.
+
 **Problem:** Preprocessing feeds the model absolute values sampled at individual lag days. The June 2026 study replaced
 those with trends — cumulative rainfall over rolling windows, and river-level differences against earlier days — and
 measured a 12% reduction in weighted RMSE at Jowhar. The result is promising and **unmerged**, measured at one station,
@@ -1496,6 +1612,10 @@ no alerting path. The items below are the gap between that and an operational ea
 - **Status:** Open
 - **Issue/PR:** —
 
+**Client request, 2026-12-08:** December hackathon requirements document, "Next-month drought forecast per district":
+the 16 districts of Bakool, Bay and Lower Shabelle, from SAADAAL data, comparing one model per region with one model
+for all. The dashboard display is `saadaal-collab` backlog `DRGT-UI-001`.
+
 **Problem:** SWALIM's Combined Drought Index cannot serve as an early-warning input. It is computed at the end of each
 month, so it reports rather than predicts; it is published as per-district CSV tables with no API; and since 2021 it
 excludes NDVI because that component produced false positives. A drought early-warning capability therefore needs its own
@@ -1539,6 +1659,10 @@ DRGT-002 (consumes the index), ML-008 (the evaluation should be tracked like any
 - **Priority:** P2
 - **Status:** Open
 - **Issue/PR:** —
+
+**Client request, 2026-12-08:** December hackathon requirements document, "Drought alert stages and recipients":
+agree the stages including an early-warning stage, check how often each would have fired since 2018, and decide who
+receives drought alerts, separate from flood alerts.
 
 **Problem:** Drought degrades slowly, so a single severe-condition threshold warns too late to be actionable. The session
 proposed alerting at graded stages, from early degradation signals and climatic drivers through to severe drought, and
@@ -1638,6 +1762,39 @@ and operator expectations can diverge.
 - [ ] Startup logs show effective timezone and next expected run.
 - [ ] Tests or deployment checks verify cron interpretation.
 - [ ] This decision aligns with DATA-001 daily boundaries.
+
+### OPS-005 — Re-run missed predictions automatically after an outage
+
+- **Priority:** P1
+- **Status:** Open
+- **Issue/PR:** —
+
+**Problem:** When a station's data comes back after an outage, the days it missed have no predictions until a person
+runs a catch-up by hand. DATA-009 repairs the readings; nothing re-runs the predictions for the dates that failed.
+
+**Evidence:**
+
+- `scripts/backfill/catchup_missing_predictions.py` finds missing predictions per location and runs inference for each
+  missing date, but it prompts for a start date, so it is manual only; `scripts/backfill/batch_infer_and_risk_assess.sh`
+  is the older manual variant. Neither is called by `scripts/amadeus_saadaal_flood_forecaster_resilient.sh`.
+- The September 2026 Jowhar recovery was a manual replay; Jowhar's last prediction was again 2026-11-03 (DATA-004).
+- Client request, 2026-12-08 (December hackathon requirements document): "Automatic recovery after an outage ... the
+  forecasts are re-run automatically, without manual work" and "Self heal on flood predictions".
+
+**Done when:**
+
+- [ ] The daily run finds, per prediction station, dates inside a configured window (for example 30 days) with no
+      prediction, and re-runs inference and risk assessment for them once the input window is complete (DATA-009) and
+      passes the DATA-002 gap rule.
+- [ ] Insert-only and idempotent: an existing prediction is never rewritten; a second run changes nothing.
+- [ ] A date that still cannot be predicted is reported through RISK-005, not retried silently forever.
+- [ ] Catch-up never sends alert emails for past target dates (RISK-008).
+- [ ] A local replay of the November Jowhar stop on a database snapshot fills the gap on the first good day.
+- [ ] Turning it on in production is approved by the owner, because it writes to the production database without a
+      person in the loop.
+
+**Related:** DATA-009 (reading repair), DATA-002 (gap rule), RISK-005 (detection), RISK-008 (duplicate alerts),
+DATA-004 (motivating outage).
 
 ## Testing, developer experience, and documentation
 
