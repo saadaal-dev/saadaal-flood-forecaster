@@ -423,7 +423,9 @@ later, when the last reading aged out of the inference lag window. The outage we
 - [ ] Production verification after the 2026-12-07 deployment: Jowhar has a stored reading in
       `historical_river_level` and a row in `predicted_river_level` on 3 consecutive production days, checked
       read-only by the owner, with the query and result recorded here.
-      - 2026-12-08: owner saw a Jowhar prediction (target date 2026-12-14) on the production dashboard, the first since 2026-11-03. Day 1 of 3; query result still to record.
+      - 2026-12-08 (day 1 of 3, PASS): owner query on production: Jowhar `historical_river_level` 2026-12-06 2.18 m,
+        2026-12-07 2.10 m, 2026-12-08 2.00 m; `MAX(predicted_river_level.date)` 2026-12-08 for all five prediction
+        stations, Jowhar included. The dashboard shows a Jowhar prediction for 2026-12-14, the first since 2026-11-03.
 
 **Related:** DATA-005 (prerequisite for idempotent daily writes; `Done` as at 2026-09-30, constraint deployment to be
 confirmed), DATA-006 (station identity and thresholds; **no longer blocking**, see decision 6), DATA-009
