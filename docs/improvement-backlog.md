@@ -80,7 +80,7 @@ work lives in `saadaal-collab/docs/backlog.md` and AI-reporting work in `saadaal
 | RISK-005 | P1       | Alerts               | Detect per-station ingestion and prediction staleness       | Open   |
 | RISK-006 | P0       | Alerts               | Fix alert crash from Date/datetime regression               | Done   |
 | RISK-007 | P2       | Risk                 | Wire up or reject rainfall-based risk for ungauged stations | Open   |
-| RISK-008 | P2       | Alerts               | Prevent duplicate alert emails on repeated runs             | Open   |
+| RISK-008 | P2       | Alerts               | Email only when a station's alert worsens                   | Open   |
 | RISK-009 | P3       | Alerts               | Extend flood alerting beyond predicted river levels         | Open   |
 | DB-001   | P1       | Database             | Repair non-authoritative SQL views                          | Open   |
 | DB-002   | P2       | Database             | Unify bootstrap and migration behavior                      | Open   |
@@ -1054,15 +1054,37 @@ date.” `get_df_by_date()` computes a forecast date and immediately overwrites 
 - **Status:** Open
 - **Issue/PR:** —
 
-**Problem:** Alerts are hard-coded to `full` risk and a two-day freshness rule. The code also assumes a latest
-prediction exists before comparing dates.
+**Problem:** Email alerts are hard-coded to `full` risk and a two-day freshness rule. The dashboard uses its own
+hard-coded `high`/`full` list (`saadaal-collab` `src/views/Dashboard.vue`), so email and dashboard disagree, and
+`moderate` never alerts anywhere. The code also assumes a latest prediction exists before comparing dates.
+
+Required behaviour:
+
+- Email: sent only when a station's alert worsens (see RISK-008). Which levels may send an email is configurable.
+- Dashboard: shows `moderate`, `high` and `full` (`saadaal-collab` DASH-005).
+
+**Evidence:** `alert.py` calls `get_df_by_date(..., risk_level='full')`; `flood_status.py` defaults to `'full'` with
+an `ILIKE` filter; `main()` stops when the newest prediction across all stations is more than 2 days old. Level order
+`low < moderate < high < full` is set in `risk_assessment.py`.
 
 **Done when:**
 
-- [ ] Minimum alert risk and maximum accepted age are validated configuration values.
+- [ ] An `[alerts]` section in `config/config.ini` holds validated values: `email_min_level` (default `full`),
+      `ui_min_level` (default `moderate`), `alarm_level` (default `full`) and `max_prediction_age_days` (default `2`).
+- [ ] Level order is fixed in code (`low < moderate < high < full`); validation rejects unknown level names and an
+      `email_min_level` below `ui_min_level` (an email never announces a level the dashboard hides).
+- [ ] Email selects rows with `risk_level` at or above `email_min_level`, then applies the escalation rule of RISK-008.
+- [ ] Risk assessment stores an alert tier per prediction from this policy, and the dashboard reads it instead of a
+      hard-coded list (`saadaal-collab` DASH-005).
 - [ ] Empty prediction tables and timezone boundaries have explicit outcomes.
-- [ ] Tests cover each risk threshold, fresh/stale/empty data, delivery success, and delivery failure.
+- [ ] Tests cover each level setting, invalid config, fresh/stale/empty data, delivery success, and delivery failure.
 - [ ] Operators can distinguish “no risk,” “stale predictions,” and “alert delivery failed.”
+- [ ] `docs/components/risk-and-alerts.md` and the configuration guide describe the settings and that changing them
+      is a release.
+
+**Related:** RISK-008 (email only on worsening; must land with or before any lower `email_min_level`, or each extra
+level adds a daily repeat), RISK-001 (a stale `risk_level` gives a stale alert tier), RISK-002 (same email),
+RISK-005 (per-station freshness), `saadaal-collab` DASH-005 (dashboard shows `moderate`).
 
 ### RISK-004 — Configure and test failed-email output
 
@@ -1281,7 +1303,7 @@ having a fallback once it is detected.
 metadata ownership), SENS-001 (sensor coverage validation). Proceeding without at least a recorded position on SENS-003
 risks building risk classification on cleaning rules that are themselves unresolved.
 
-### RISK-008 — Prevent duplicate alert emails on repeated runs
+### RISK-008 — Email only when a station's alert worsens
 
 - **Priority:** P2
 - **Status:** Open
@@ -1290,7 +1312,13 @@ risks building risk classification on cleaning rules that are themselves unresol
 **Problem:** Alert dispatch keeps no record of what has already been sent, so it is not idempotent. Every successful run
 that finds a `full` prediction mails the contact list again. The once-daily production schedule keeps this latent, but
 any repeat run on the same day re-sends: a manual `scripts/ops/trigger_forecast_now.sh`, a catch-up, a redeploy that
-triggers a verification run, or any increase in cron frequency.
+triggers a verification run, or any increase in cron frequency. During a multi-day event the same `full` level is also
+mailed again every day. Every level added under RISK-003 would multiply these repeats.
+
+Required behaviour: an email is sent only when a station's alert worsens, that is, its risk level is higher than the
+last level emailed for that station (`moderate` → `high`, `high` → `full`). A station's first alert counts as
+worsening. No email while the level stays the same or improves. The dashboard still shows the current level every day
+(`saadaal-collab` DASH-005).
 
 **Evidence** (verified 2026-09-28):
 
@@ -1307,19 +1335,22 @@ triggers a verification run, or any increase in cron frequency.
 
 **Done when:**
 
-- [ ] A dispatch record identifies what has been alerted on, keyed at least on station, target date, and risk level.
+- [ ] A record of alerts sent is stored in the database (for example an `alert_dispatch` table: station, target date,
+      risk level, recipient, sent time), added to `sql/database_bootstrap.sql` and a migration.
+- [ ] The last level emailed per station is read from that record; a station is emailed only when its highest level at
+      or above `email_min_level` (RISK-003) is higher than that last level, or it has no previous alert.
+- [ ] When a station's level improves, the record lets a later worsening email again (for example the last level
+      falls back when the station drops below the emailed level); the reset rule is documented.
 - [ ] A repeat run with unchanged predictions sends nothing and says so in the log.
-- [ ] A genuine change — a new station entering `full`, or a risk level that moved — still alerts.
-- [ ] The intended behaviour for an ongoing multi-day event is decided explicitly: re-alert daily, or alert on change
-      only.
 - [ ] Delivery failures do not mark an alert as sent, so the next run retries it.
-- [ ] Tests cover repeat runs, changed predictions, and a failed delivery followed by a successful retry.
+- [ ] Tests: same level on two days → one email; `moderate` → `high` → a second email; improve then worsen again →
+      an email; repeat run on the same day → no email; failed delivery then a successful retry → one recorded send.
 - [ ] Operations documentation states that running the pipeline more than once a day is safe.
 
-**Related:** RISK-001 (a stale `risk_level` keeps an out-of-date `full` label alive, so the two defects compound: the
-duplicate send is driven by a classification that should no longer apply), RISK-003 (alert policy and freshness become
-configuration, which is where a "re-alert after N hours" rule would belong), RISK-005 (per-station staleness detection
-adds alert paths that must not themselves duplicate).
+**Related:** RISK-003 (configurable levels that may email; this rule is applied after its level filter),
+`saadaal-collab` DASH-005 (dashboard shows the current level every day, independent of email), RISK-001 (a stale
+`risk_level` keeps an out-of-date level alive, so it can block or trigger an escalation wrongly), RISK-005 (per-station
+staleness detection adds alert paths that must not themselves duplicate).
 
 ### RISK-009 — Extend flood alerting beyond predicted river levels
 
