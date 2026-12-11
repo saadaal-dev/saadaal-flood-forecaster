@@ -85,6 +85,7 @@ work lives in `saadaal-collab/docs/backlog.md` and AI-reporting work in `saadaal
 | DB-001   | P1       | Database             | Repair non-authoritative SQL views                          | Open   |
 | DB-002   | P2       | Database             | Unify bootstrap and migration behavior                      | Open   |
 | DB-003   | P3       | Database             | Define referential-integrity strategy                       | Open   |
+| DB-004   | P1       | Database             | Missing readings are classed FULL in `most_recent_readings` | Open   |
 | ML-001   | P2       | ML/Operations        | Remove hard-coded production station/model choices          | Open   |
 | ML-002   | P2       | ML                   | Bind preprocessing configuration to model artifacts         | Open   |
 | ML-003   | P2       | ML                   | Handle incomplete/future inputs explicitly                  | Open   |
@@ -1449,6 +1450,45 @@ named application rows are not automatically prevented.
 - [ ] Enforceable relationships receive migrations and delete/update behavior tests.
 - [ ] Non-enforced relationships receive automated integrity checks with actionable reports.
 - [ ] The data-model diagram distinguishes enforced constraints from conceptual joins.
+
+### DB-004 — Missing readings are classed FULL in `most_recent_readings`
+
+- **Priority:** P1
+- **Status:** Open
+- **Issue/PR:** —
+
+**Problem:** Bardheere and Bualle have reported no real reading since 2026-08-17; their latest stored reading is
+`NaN`. The view `public.most_recent_readings` classifies each station's latest reading with
+`CASE WHEN reading >= "full" THEN 'FULL' ...`, and PostgreSQL orders `NaN` above every number, so `NaN >= "full"` is true
+and both stations are reported as **FULL**, the highest flood risk, while no measurement exists. Anything that reads the
+view's `threshold` (the dashboard's River Flooding Snapshot and map, any alert built on it) shows a false flood alarm.
+
+**Evidence:**
+
+- View definition in the 2026-12-11 production dump (`db-snapshot/dumps/postgres-20261211-160546.dump`):
+  `most_recent_readings` takes the newest row per station from `public.station_full_readings` (which reads
+  `public.station_river_data`) and applies the `FULL` / `HIGH` / `MODERATE` / `NORMAL` CASE above, with no `NaN` or
+  `NULL` guard.
+- In the same snapshot, Bardheere and Bualle's latest `reading_date` is 2026-08-17 and their reading is `NaN`; both
+  gauges are listed as `status = 'Non Functional'` in station metadata.
+- The dashboard branch `fix/indicators-ui` (saadaal-collab) already shows these stations grey with "No data" by
+  treating `NaN` client-side, but the view itself still returns `FULL`.
+- `public.station_river_data` and these views are filled and owned outside this repository (host cron), so the fix is a
+  database change the owner applies.
+
+**Done when:**
+
+- [ ] The view returns a distinct `NO_DATA` (or `NULL`) threshold when the latest reading is `NaN`, `NULL` or a known
+      sentinel (for example `-999`), checked before any `>=` comparison.
+- [ ] Optionally, a reading older than a configured age (for example 7 days) is also reported as stale, not as a current
+      risk level.
+- [ ] The change is a reviewed SQL migration applied by the owner, with the old view definition kept for rollback.
+- [ ] A read-only check on production after the change shows Bardheere and Bualle as `NO_DATA`, and the five active
+      stations unchanged.
+- [ ] The dashboard reads the new value (saadaal-collab), and no alert is raised for a station with `NO_DATA`.
+
+**Related:** DB-001 (non-authoritative SQL views), DATA-010 (absent readings vs fetch failures), RISK-003 (alert
+levels), saadaal-collab DASH-002 / DASH-005.
 
 ## Machine learning and scheduling
 
