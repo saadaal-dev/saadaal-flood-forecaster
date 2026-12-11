@@ -56,7 +56,7 @@ work lives in `saadaal-collab/docs/backlog.md` and AI-reporting work in `saadaal
 | DATA-001 | P1       | Data                 | Define and test timestamp/timezone semantics                | Open   |
 | DATA-002 | P1       | Data                 | Replace implicit missing-data behavior with explicit policy | Open   |
 | DATA-003 | P2       | Data                 | Verify historical Open-Meteo incremental boundaries         | Open   |
-| DATA-004 | P1       | Data                 | Replace positional SWALIM scraping with per-station fetch   | Open   |
+| DATA-004 | P1       | Data                 | Replace positional SWALIM scraping with per-station fetch   | Done   |
 | DATA-005 | P1       | Data                 | Enforce historical river-level uniqueness                   | Done   |
 | DATA-006 | P2       | Data                 | Consolidate river-station metadata ownership                | Open   |
 | DATA-007 | P3       | Data                 | Normalize loader date-range APIs                            | Open   |
@@ -253,7 +253,7 @@ date and `max_date + one day` logic.
 ### DATA-004 — Replace positional SWALIM scraping with per-station fetches
 
 - **Priority:** P1 (raised from P2 on 2026-09-22: this is no longer hypothetical, see below)
-- **Status:** Open — code done and deployed 2026-12-07 (PR #112, merge `2c38802`); production verification day 1 of 3 passed 2026-12-08
+- **Status:** Done (2026-12-10) — deployed 2026-12-07 (PR #112, merge `2c38802`); verified on production 2026-12-08 to 2026-12-10
 - **Issue/PR:** #112
 
 **Scope:** confirm the Jowhar fix is holding (forecasts stopped after 2026-11-03), fill the missed days and make sure it
@@ -419,12 +419,18 @@ later, when the last reading aged out of the inference lag window. The outage we
 - [x] The existing `test_fetch_latest_river_data` is replaced: it asserts the `len(...) == 7` behaviour this item
       removes, and it is marked `integration_db` when it needs network rather than PostgreSQL.
 - [x] `docs/components/data-ingestion.md` describes the new source precedence and the HTML page's reduced role.
-- [ ] Production verification after the 2026-12-07 deployment: Jowhar has a stored reading in
+- [x] Production verification after the 2026-12-07 deployment: Jowhar has a stored reading in
       `historical_river_level` and a row in `predicted_river_level` on 3 consecutive production days, checked
       read-only by the owner, with the query and result recorded here.
       - 2026-12-08 (day 1 of 3, PASS): read-only query on production: Jowhar `historical_river_level` 2026-12-06 2.18 m,
         2026-12-07 2.10 m, 2026-12-08 2.00 m; `MAX(predicted_river_level.date)` 2026-12-08 for all five prediction
         stations, Jowhar included. The dashboard shows a Jowhar prediction for 2026-12-14, the first since 2026-11-03.
+      - 2026-12-09 and 2026-12-10 (days 2 and 3 of 3, PASS): same read-only query, run on 2026-12-10: Jowhar
+        `historical_river_level` 2026-12-08 2.00 m, 2026-12-09 1.95 m, 2026-12-10 1.90 m; `MAX(predicted_river_level.date)`
+        2026-12-10 for all five prediction stations, Jowhar included.
+- Follow-up, not part of this item: the missed days 2026-11-04 to 2026-12-07 are still empty for Jowhar (readings and
+  predictions). The guided backfill is `db-snapshot/05-backfill-station.sh Jowhar` (owner runs it; it writes to
+  production).
 
 **Related:** DATA-005 (prerequisite for idempotent daily writes; `Done` as at 2026-09-30, constraint deployment to be
 confirmed), DATA-006 (station identity and thresholds; **no longer blocking**, see decision 6), DATA-009
