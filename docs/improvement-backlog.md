@@ -1170,6 +1170,13 @@ is NULL). The display is `saadaal-collab` backlog `DASH-002`; self-healing is OP
       outcome of today's attempt (`ok`, `not enough data`, `failed` + reason), in a place the dashboard can read (for
       example a run-status table or view). The schema is an owner-approved migration; the replay of the November Jowhar
       stop shows Jowhar `failed` from the first day.
+- [ ] Proposed shape (checked 2026-12-14: no run or status table exists in Hasura, and `predicted_river_level` has no
+      status or error field): table `flood_forecaster.prediction_run_status` with one row per station per run day:
+      `station`, `run_date`, `outcome` (`ok` / `not_enough_data` / `failed`), `reason` (short error text, e.g.
+      "Missing river level data"), `created_at`. Written by the inference step on success and on failure (today
+      `amadeus_saadaal_flood_forecaster_resilient.sh` only echoes the failure and exits `2`). Exposed read-only in Hasura
+      with the same anonymous select permission as the prediction table, so `saadaal-collab` DASH-002 can show a
+      "Failed" badge with the reason.
 - [ ] The recipient (a named person) is agreed with the client and recorded in the operations documentation.
 - [ ] Operations documentation states the per-station thresholds and the response procedure.
 
