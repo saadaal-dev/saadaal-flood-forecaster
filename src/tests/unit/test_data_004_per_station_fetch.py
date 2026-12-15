@@ -142,7 +142,12 @@ class TestFetchByStationId:
         from flood_forecaster_cli.commands.data_ingestion import fetch_river_data
 
         post.by_id[6] = requests.exceptions.ConnectionError("down")
-        with mock.patch.object(api, "insert_river_data", return_value=1) as insert, \
+        # The CLI asks for today's reading; pin it to the capture date, or the test stops passing
+        # DAILY_WINDOW_DAYS after the fixtures were captured (it broke on 2026-12-14).
+        real_fetch = api.fetch_latest_river_data
+        with mock.patch.object(api, "fetch_latest_river_data",
+                               side_effect=lambda cfg, **kw: real_fetch(cfg, expected_date=CAPTURE_DATE, **kw)), \
+                mock.patch.object(api, "insert_river_data", return_value=1) as insert, \
                 mock.patch.object(api, "check_station_inventory"), \
                 mock.patch.object(api, "reconcile_station_ids_with_database"):
             outcome = CliRunner().invoke(fetch_river_data, ["-c", MOCK_CONFIG])
